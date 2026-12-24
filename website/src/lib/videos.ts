@@ -1,7 +1,14 @@
 import "server-only";
 
 import { cacheLife, cacheTag, updateTag } from "next/cache";
-import { rest, storage, storeConfig } from "@/lib/rest";
+import {
+  STORAGE_INDEX,
+  commitStorage,
+  ensureStorageBranch,
+  readStorageJson,
+  storageRawBase,
+  type StorageChange,
+} from "@/lib/github-store";
 import { COURSES } from "@/lib/resources";
 
 /**
@@ -11,10 +18,11 @@ import { COURSES } from "@/lib/resources";
  * worth a student's afternoon. It is indexed with the course so that it
  * sits with the slides and the notes rather than in a document somewhere.
  *
- * The thumbnail is kept on this site. YouTube's picture is fetched once, by
- * the server, and the reader gets it from this site's own address, because a
- * page that asks somebody else's server for an image tells that server who
- * was reading. The video itself is YouTube's, and a reader who presses play
+ * The thumbnail is kept on the `storage` branch of the repository, beside
+ * the course files. YouTube's picture is fetched once, by the server, and
+ * the reader gets it from this site's own branch address, because a page
+ * that asks somebody else's server for an image tells that server who was
+ * reading. The video itself is YouTube's, and a reader who presses play
  * loads it from there, from the embed that does not set tracking cookies
  * until it is played.
  */
@@ -73,16 +81,15 @@ export function parseYoutubeId(input: string): string | null {
 /** The address of the picture we keep. */
 export function thumbnailUrl(video: CourseVideo): string | null {
   if (!video.thumb_path) return null;
-  const base = thumbBaseUrl();
-  if (!base) return null;
-  return `${base}/${video.thumb_path.split("/").map(encodeURIComponent).join("/")}`;
+  return `${thumbBaseUrl()}/${video.thumb_path
+    .split("/")
+    .map(encodeURIComponent)
+    .join("/")}`;
 }
 
-/** The address the pictures are served from, on this site. */
-export function thumbBaseUrl(): string | null {
-  const { url } = storeConfig() ?? { url: "" };
-  if (!url) return null;
-  return `${url}/storage/v1/object/public/${BUCKET}`;
+/** The address the pictures are served from, on this site's storage branch. */
+export function thumbBaseUrl(): string {
+  return `${storageRawBase()}/${BUCKET}`;
 }
 
 /** The embed address, which is the one that does not track until it plays. */
@@ -97,22 +104,44 @@ export function watchUrl(video: CourseVideo): string {
 
 /* --------------------------------------------------------------- reading */
 
+function jsonText(value: unknown): string {
+  return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+async function readVideoRows(): Promise<CourseVideo[]> {
+  const rows = await readStorageJson<CourseVideo[]>(STORAGE_INDEX.videos, []);
+  return Array.isArray(rows) ? rows : [];
+}
+
+async function saveVideoRows(
+  rows: CourseVideo[],
+  message: string,
+  extra: StorageChange[] = []
+): Promise<void> {
+  await commitStorage(
+    [...extra, { path: STORAGE_INDEX.videos, content: jsonText(rows) }],
+    message
+  );
+}
+
+function byCoursePosition(a: CourseVideo, b: CourseVideo): number {
+  return (
+    a.position - b.position ||
+    (a.created_at ?? "").localeCompare(b.created_at ?? "")
+  );
+}
+
 /** The videos of a course, in the order the staff put them in. */
 export async function getCourseVideos(course: string): Promise<CourseVideo[]> {
   "use cache";
   cacheLife("hours");
   cacheTag("videos");
 
-  if (!storeConfig()) return [];
-
   try {
-    const rows = await rest<CourseVideo[]>(
-      `course_videos?course=eq.${encodeURIComponent(
-        course
-      )}&select=*&order=position.asc,created_at.asc`
-    );
-    return rows ?? [];
-  } catch {
+    const rows = await readVideoRows();
+    return rows.filter((row) => row.course === course).sort(byCoursePosition);
+  } catch (error) {
+    console.error("videos: the GitHub videos index could not be read", error);
     return [];
   }
 }
@@ -123,46 +152,39 @@ export async function getAllVideos(): Promise<CourseVideo[]> {
   cacheLife("hours");
   cacheTag("videos");
 
-  if (!storeConfig()) return [];
-
   try {
-    const rows = await rest<CourseVideo[]>(
-      "course_videos?select=*&order=course.asc,position.asc,created_at.asc"
+    const rows = await readVideoRows();
+    return rows.sort(
+      (a, b) =>
+        a.course.localeCompare(b.course) || byCoursePosition(a, b)
     );
-    return rows ?? [];
-  } catch {
+  } catch (error) {
+    console.error("videos: the GitHub videos index could not be read", error);
     return [];
   }
 }
 
 /* --------------------------------------------------------------- writing */
 
-/** Makes sure the bucket for the pictures exists. Safe to run again. */
+/** Makes sure the storage branch exists. Safe to run again. */
 export async function ensureThumbBucket(): Promise<void> {
-  const head = await storage(`bucket/${BUCKET}`);
-  if (head.ok) return;
+  await ensureStorageBranch();
+}
 
-  await storage("bucket", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      id: BUCKET,
-      name: BUCKET,
-      public: true,
-      file_size_limit: 2 * 1024 * 1024,
-    }),
-  });
+interface Thumbnail {
+  path: string;
+  bytes: Uint8Array;
 }
 
 /**
- * Fetches the picture of a video and keeps it here.
+ * Fetches the picture of a video so it can be kept with the bytes.
  *
  * The fetch is on the server. YouTube sends three sizes and only one of
  * them is always there, so they are tried in turn and the first that
  * answers is the one that is kept. A video with no picture is not a
  * failure: the card draws its own mark instead.
  */
-async function fetchThumbnail(youtubeId: string): Promise<string | null> {
+async function fetchThumbnail(youtubeId: string): Promise<Thumbnail | null> {
   for (const name of THUMBNAILS) {
     try {
       const res = await fetch(
@@ -171,17 +193,11 @@ async function fetchThumbnail(youtubeId: string): Promise<string | null> {
       );
       if (!res.ok) continue;
 
-      const bytes = Buffer.from(await res.arrayBuffer());
+      const bytes = new Uint8Array(await res.arrayBuffer());
       // The "not found" picture is a grey box, and it is small.
       if (bytes.length < 1500) continue;
 
-      const path = `${youtubeId}.jpg`;
-      const put = await storage(`object/${BUCKET}/${path}`, {
-        method: "POST",
-        headers: { "Content-Type": "image/jpeg", "x-upsert": "true" },
-        body: bytes,
-      });
-      if (put.ok) return path;
+      return { path: `${youtubeId}.jpg`, bytes };
     } catch {
       // Try the next size.
     }
@@ -205,67 +221,69 @@ export async function addVideo(args: {
   }
 
   const title = args.title.trim() || `Video ${youtubeId}`;
-  await ensureThumbBucket();
+  const rows = await readVideoRows();
+  if (
+    rows.some(
+      (row) => row.course === args.course && row.youtube_id === youtubeId
+    )
+  ) {
+    throw new Error("That video is already on this course.");
+  }
+
   const thumb = await fetchThumbnail(youtubeId);
 
   // The order the videos appear in. A plain count rather than a clock: a
   // clock is a number too large for the column, and an order that is the
   // order they were added is the one anybody expects.
-  const last = await rest<{ position: number }[]>(
-    `course_videos?course=eq.${encodeURIComponent(
-      args.course
-    )}&select=position&order=position.desc&limit=1`
-  );
-  const position = (last?.[0]?.position ?? 0) + 1;
+  const position =
+    rows
+      .filter((row) => row.course === args.course)
+      .reduce((max, row) => Math.max(max, row.position || 0), 0) + 1;
 
-  const row = {
+  const row: CourseVideo = {
     id: `vid_${crypto.randomUUID().slice(0, 8)}_${Date.now().toString(36)}`,
     course: args.course,
     title,
     youtube_id: youtubeId,
     note: args.note?.trim() || null,
     position,
-    thumb_path: thumb,
+    thumb_path: thumb?.path ?? null,
     added_by: args.addedBy,
+    created_at: new Date().toISOString(),
   };
 
-  const created = await rest<CourseVideo[]>("course_videos", {
-    method: "POST",
-    body: row,
-    prefer: "return=representation",
-  }).catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : "";
-    if (message.includes("23505") || message.includes("duplicate key")) {
-      throw new Error("That video is already on this course.");
-    }
-    throw error;
-  });
+  await saveVideoRows(
+    [...rows, row],
+    `feat(videos): add ${title} to ${args.course}`,
+    thumb
+      ? [{ path: `${BUCKET}/${thumb.path}`, content: thumb.bytes }]
+      : []
+  );
 
   updateTag("videos");
-  return created[0] as CourseVideo;
+  return row;
 }
 
 /** Take a video off a course. */
 export async function removeVideo(id: string): Promise<void> {
-  const rows = await rest<(CourseVideo & { thumb_path: string | null })[]>(
-    `course_videos?id=eq.${encodeURIComponent(id)}&select=*`
-  );
-  const row = rows?.[0];
+  const rows = await readVideoRows();
+  const row = rows.find((video) => video.id === id);
   if (!row) return;
 
-  if (row.thumb_path) {
-    await storage(
-      `object/${BUCKET}/${row.thumb_path
-        .split("/")
-        .map(encodeURIComponent)
-        .join("/")}`,
-      { method: "DELETE" }
-    );
-  }
+  const remaining = rows.filter((video) => video.id !== id);
+  const sharedThumb = remaining.some(
+    (video) => video.thumb_path && video.thumb_path === row.thumb_path
+  );
+  const extra: StorageChange[] =
+    row.thumb_path && !sharedThumb
+      ? [{ path: `${BUCKET}/${row.thumb_path}`, remove: true }]
+      : [];
 
-  await rest(`course_videos?id=eq.${encodeURIComponent(id)}`, {
-    method: "DELETE",
-  });
+  await saveVideoRows(
+    remaining,
+    `feat(videos): remove ${row.title} from ${row.course}`,
+    extra
+  );
   updateTag("videos");
 }
 
@@ -275,10 +293,16 @@ export async function updateVideo(
   title: string,
   note: string
 ): Promise<void> {
-  await rest(`course_videos?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: { title: title.trim(), note: note.trim() || null },
-  });
+  const rows = await readVideoRows();
+  if (!rows.some((video) => video.id === id)) return;
+
+  const next = rows.map((video) =>
+    video.id === id
+      ? { ...video, title: title.trim(), note: note.trim() || null }
+      : video
+  );
+
+  await saveVideoRows(next, `feat(videos): update video ${id}`);
   updateTag("videos");
 }
 
