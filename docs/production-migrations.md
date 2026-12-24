@@ -35,7 +35,7 @@ thumbnails now live on the `storage` branch of `manofval0r/thehood`, not in
 Supabase. The tables `files`, `course_folders` and `course_videos` are no
 longer read or written by the site. Initialize or check the branch with
 `node tools/migrate-files.js` from `website/` and set `GITHUB_STORAGE_TOKEN`
-in Vercel (Production/Preview) and `website/.env.local`. See
+in Vercel Production and `website/.env.local`. See
 `docs/STORAGE_CONFIG.md`.
 
 Supabase is still required for staff sign-in, assignments, comments, the
@@ -47,8 +47,8 @@ counts and videos work from GitHub storage alone.
 
 Applied 2026-12-24: the `storage` branch exists with empty
 `index/files.json`, `index/folders.json` and `index/videos.json`;
-`GITHUB_STORAGE_TOKEN` is set in Vercel Production and Preview; production
-build `10wlj8cei` is Ready. Public course pages, viewers, search, bulletin,
+`GITHUB_STORAGE_TOKEN` is set in Vercel `GITHUB_STORAGE_TOKEN` is set in Vercel Production (Preview reads fall back to
+public raw URLs); production build `10wlj8cei` is Ready. Public course pages, viewers, search, bulletin,
 timetable and tools return 200. Admin file APIs return 401 and `/api/updates`
 returns 500 because the Supabase project is unreachable.
 
