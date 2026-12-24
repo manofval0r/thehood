@@ -28,6 +28,23 @@ Notes:
 - `visitors do not need Supabase credentials; all access goes through
   server-side routes that use the service role key.
 
+## Course storage moved to GitHub (2026-12-24)
+
+The course file index, folders, video index, uploaded file bytes and video
+thumbnails now live on the `storage` branch of `manofval0r/thehood`, not in
+Supabase. The tables `files`, `course_folders` and `course_videos` are no
+longer read or written by the site. Initialize or check the branch with
+`node tools/migrate-files.js` from `website/` and set `GITHUB_STORAGE_TOKEN`
+in Vercel (Production/Preview) and `website/.env.local`. See
+`docs/STORAGE_CONFIG.md`.
+
+Supabase is still required for staff sign-in, assignments, comments, the
+bulletin, notifications and attendance. The production project
+`ufxoqzabqdnrjwxvuaxs` is unreachable (DNS no longer resolves), so staff
+sign-in and all Supabase-backed features stay down until that project is
+restored or a replacement is connected. Course pages, viewers, search, file
+counts and videos work from GitHub storage alone.
+
 ## Assignment creation — current and planned
 
 **Now (2026-11):** creation is fully public. Anyone can set an assignment,
