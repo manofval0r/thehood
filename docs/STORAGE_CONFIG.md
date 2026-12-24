@@ -24,7 +24,7 @@ public, free and sends permissive CORS headers.
 
 - `GITHUB_STORAGE_TOKEN` - required for uploads, folder changes, video changes
   and deletions. A fine-grained or classic token with contents write access to
-  `manofval0r/thehood`. Set it in Vercel for Production/Preview and locally in
+  `manofval0r/thehood`. Set it in Vercel for Production and locally in
   `website/.env.local`.
 - `GITHUB_STORAGE_REPO` - optional, defaults to `manofval0r/thehood`.
 - `GITHUB_STORAGE_BRANCH` - optional, defaults to `storage`.
