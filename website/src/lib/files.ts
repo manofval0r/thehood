@@ -198,7 +198,10 @@ function mergeArchive(rows: CourseFile[]): CourseFile[] {
         ? {
             ...file,
             title: override.title || file.title,
-            folder: override.folder ?? "",
+            folder:
+              override.folder === undefined
+                ? file.folder
+                : override.folder ?? "",
           }
         : file
     );
@@ -408,22 +411,34 @@ export async function deleteFile(id: string): Promise<void> {
 export async function renameFile(id: string, title: string): Promise<void> {
   const rows = await readIndexRows();
   const existing = rows.find((r) => r.id === id);
+  let next: CourseFile[];
+  let base: CourseFile;
+
   if (existing) {
-    await saveIndexRows(
-      rows.map((r) => (r.id === id ? { ...r, title } : r)),
-      `feat(files): rename ${id} to ${title}`
-    );
-    return;
+    base = existing;
+    next = rows.map((r) => (r.id === id ? { ...r, title } : r));
+  } else {
+    // Archive files have no row until staff move or rename one. The row is an
+    // override: the scan still supplies the address, size and type.
+    const archive = archiveRow(id);
+    if (!archive) return;
+    base = archive;
+    next = [...rows, { ...archive, storage_path: null, title }];
   }
 
-  // Archive files have no row until staff move or rename one. The row is an
-  // override: the scan still supplies the address, size and type.
-  const archive = archiveRow(id);
-  if (!archive) return;
-  await saveIndexRows(
-    [...rows, { ...archive, storage_path: null, title }],
-    `feat(files): rename ${id} to ${title}`
+  const folder = folderOf(base);
+  const clash = mergeArchive(next).some(
+    (f) =>
+      f.id !== id &&
+      f.course === base.course &&
+      folderOf(f) === folder &&
+      f.title === title
   );
+  if (clash) {
+    throw duplicateTitle(base.course, title, folder);
+  }
+
+  await saveIndexRows(next, `feat(files): rename ${id} to ${title}`);
 }
 
 /** Makes sure the storage branch exists. Safe to run again. */
@@ -617,12 +632,12 @@ async function relocateFolder(
     throw new Error("A folder cannot be moved inside itself.");
   }
 
-  const [allFiles, allFolders] = await Promise.all([
+  const [allFiles, folderRows] = await Promise.all([
     readIndexRows(),
     readFolderRows(),
   ]);
   const courseFiles = allFiles.filter((row) => row.course === course);
-  const courseFolders = allFolders.filter((row) => row.course === course);
+  const courseFolders = folderRows.filter((row) => row.course === course);
   const effective = mergeArchive(courseFiles).filter(
     (file) => file.course === course
   );
@@ -716,7 +731,7 @@ async function relocateFolder(
   const movingFolders = courseFolders.filter((folder) =>
     isUnder(folder.path, source)
   );
-  const nextFolders = allFolders.map((folder) =>
+  const nextFolders = folderRows.map((folder) =>
     folder.course === course && isUnder(folder.path, source)
       ? { ...folder, path: replaceRoot(folder.path, source, destination) }
       : folder
