@@ -1,10 +1,18 @@
 import "server-only";
 
 import { cacheLife, cacheTag, updateTag } from "next/cache";
-import { rest, storage, storeConfig } from "@/lib/rest";
+import {
+  STORAGE_INDEX,
+  commitStorage,
+  ensureStorageBranch,
+  readStorageJson,
+  storageRawUrl,
+  type StorageChange,
+} from "@/lib/github-store";
 import {
   cleanPath,
   folderName,
+  folderOf,
   parentPath,
   pathChain,
 } from "@/lib/file-tree";
@@ -19,12 +27,15 @@ import { ARCHIVE } from "@/lib/archive";
  *   - An archive file lives in the repository and is served from the site's
  *     own public folder. It is in the index so the course page, the search
  *     and the counts all agree about what exists.
- *   - An uploaded file lives in Supabase Storage and was added by staff
- *     through the staff area. It can be removed from here.
+ *   - An uploaded file lives on the `storage` branch of the repository and
+ *     was added by staff through the staff area. It can be removed from
+ *     here.
  *
- * The index is cached and tagged. An upload calls revalidateTag("files"), so
- * the course page, the search and the counts all pick the change up on the
- * next request instead of waiting for the cache to age out.
+ * The index and the uploaded bytes live on that branch as JSON and Git
+ * objects. The index is cached and tagged. An upload calls
+ * updateTag("files"), so the course page, the search and the counts all pick
+ * the change up on the next request instead of waiting for the cache to age
+ * out.
  */
 
 export type FileType = "pdf" | "pptx" | "xlsx" | "doc" | "other";
@@ -38,8 +49,9 @@ export interface CourseFile {
   url: string;
   size: number | null;
   source: "archive" | "upload";
-  /** The key in the storage bucket. Null for an archive file. */
+  /** The key in the course-files folder. Null for an archive file. */
   storage_path?: string | null;
+  uploaded_by?: string | null;
   uploaded_at?: string;
   /**
    * The folder inside the course.
@@ -51,36 +63,70 @@ export interface CourseFile {
   folder?: string | null;
 }
 
-const BUCKET = "course-files";
+interface FolderRow {
+  id: string;
+  course: string;
+  path: string;
+}
 
 /** Supabase's free tier allows far more than this per object. */
 export const MAX_UPLOAD_BYTES = 25 * 1024 * 1024;
 
-function base(): { url: string; key: string } {
-  const config = storeConfig();
-  if (!config) {
-    throw new Error(
-      "The file store is not configured: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY must be set."
-    );
-  }
-  return config;
-}
-
+/** The storage branch is always readable; writes need GITHUB_STORAGE_TOKEN. */
 export function isConfigured(): boolean {
-  return storeConfig() !== null;
+  return true;
 }
 
 /* --------------------------------------------------------------- reading */
+
+function jsonText(value: unknown): string {
+  return `${JSON.stringify(value, null, 2)}\n`;
+}
+
+async function readIndexRows(): Promise<CourseFile[]> {
+  const rows = await readStorageJson<CourseFile[]>(STORAGE_INDEX.files, []);
+  return Array.isArray(rows) ? rows : [];
+}
+
+async function readFolderRows(): Promise<FolderRow[]> {
+  const rows = await readStorageJson<FolderRow[]>(STORAGE_INDEX.folders, []);
+  return Array.isArray(rows) ? rows : [];
+}
+
+async function saveIndexRows(
+  rows: CourseFile[],
+  message: string,
+  extra: StorageChange[] = []
+): Promise<void> {
+  await commitStorage(
+    [
+      ...extra,
+      { path: STORAGE_INDEX.files, content: jsonText(rows) },
+    ],
+    message
+  );
+}
+
+async function saveFolderRows(
+  rows: FolderRow[],
+  message: string,
+  extra: StorageChange[] = []
+): Promise<void> {
+  await commitStorage(
+    [
+      ...extra,
+      { path: STORAGE_INDEX.folders, content: jsonText(rows) },
+    ],
+    message
+  );
+}
 
 async function readIndex(): Promise<CourseFile[]> {
   "use cache";
   cacheLife("hours");
   cacheTag("files");
 
-  const rows = await rest<CourseFile[]>(
-    "files?select=*&order=uploaded_at.desc"
-  );
-  return rows ?? [];
+  return readIndexRows();
 }
 
 /**
@@ -135,10 +181,9 @@ export function fileSize(bytes: number | null): string | undefined {
  * when the site is built, from what is actually in the folder.
  *
  * The index is the truth about the files staff added, and about where a
- * member of staff has moved an archive file to. So an archive file keeps
- * its title from the scan and takes its folder from the index when the
- * index has one, because moving a file is a thing a person does and
- * naming one is a thing the repository decides.
+ * member of staff has moved or renamed an archive file. So an archive file
+ * keeps its address and its type from the scan, and takes its title and
+ * folder from the index when the index has a row for it.
  */
 function mergeArchive(rows: CourseFile[]): CourseFile[] {
   const index = new Map(rows.map((r) => [r.id, r]));
@@ -150,7 +195,11 @@ function mergeArchive(rows: CourseFile[]): CourseFile[] {
     const override = index.get(file.id);
     out.push(
       override
-        ? { ...file, folder: override.folder ?? file.folder }
+        ? {
+            ...file,
+            title: override.title || file.title,
+            folder: override.folder ?? "",
+          }
         : file
     );
   }
@@ -167,23 +216,21 @@ function mergeArchive(rows: CourseFile[]): CourseFile[] {
  * list the site had when it was last built.
  */
 export async function getCourseFiles(courseCode: string): Promise<CourseFile[]> {
-  if (!isConfigured()) return archiveFiles()[courseCode] ?? [];
-
   try {
     const merged = mergeArchive(await readIndex());
     return merged.filter((r) => r.course === courseCode);
-  } catch {
+  } catch (error) {
+    console.error("files: the GitHub file index could not be read", error);
     return archiveFiles()[courseCode] ?? [];
   }
 }
 
 /** The whole index, for the search and the counts. */
 export async function getAllFiles(): Promise<CourseFile[]> {
-  if (!isConfigured()) return Object.values(archiveFiles()).flat();
-
   try {
     return mergeArchive(await readIndex());
-  } catch {
+  } catch (error) {
+    console.error("files: the GitHub file index could not be read", error);
     return Object.values(archiveFiles()).flat();
   }
 }
@@ -247,23 +294,33 @@ function slugFor(code: string): string {
   return course ? course.slug : safeName(code).toLowerCase();
 }
 
-/** The public URL of an object in the bucket. */
+/** The public URL of an object on the storage branch. */
 export function publicUrl(path: string): string {
-  const { url } = base();
-  return `${url}/storage/v1/object/public/${BUCKET}/${path
-    .split("/")
-    .map(encodeURIComponent)
-    .join("/")}`;
+  return storageRawUrl(`course-files/${path}`);
+}
+
+function duplicateTitle(course: string, title: string, folder: string): Error {
+  return new Error(
+    `There is already a file called "${title}"${
+      folder ? ` in ${folder}` : ""
+    } on ${course}. Give it a different name, or remove the one that is there.`
+  );
+}
+
+function archiveRow(id: string): CourseFile | null {
+  for (const files of Object.values(archiveFiles())) {
+    const found = files.find((f) => f.id === id);
+    if (found) return found;
+  }
+  return null;
 }
 
 /**
  * Store a file and index it.
  *
- * The upload goes to the bucket first and the index row second. If the
- * second step fails, an object sits in the bucket that nothing points at,
- * which is untidy but harmless. The other order would leave an index row
- * pointing at a file that was never stored, which is a broken link on a
- * student's course page.
+ * The bytes and the index row are one commit on the storage branch, so a
+ * file is never in the index without its bytes and the bytes are never
+ * stored without a way to reach them.
  */
 export async function uploadFile(args: {
   course: string;
@@ -279,25 +336,22 @@ export async function uploadFile(args: {
     );
   }
 
-  const path = `${slugFor(args.course)}/${Date.now()}-${safeName(args.file.name)}`;
-  const bytes = await args.file.arrayBuffer();
-
-  const res = await storage(`object/${BUCKET}/${path}`, {
-    method: "POST",
-    headers: {
-      "Content-Type": args.file.type || "application/octet-stream",
-      "x-upsert": "false",
-    },
-    body: bytes,
-  });
-
-  if (!res.ok) {
-    throw new Error(`The upload was refused: ${res.status} ${await res.text()}`);
+  const folder = args.folder ? cleanPath(args.folder) || null : null;
+  const rows = await readIndexRows();
+  const clash = mergeArchive(rows).some(
+    (f) =>
+      f.course === args.course &&
+      folderOf(f) === (folder ?? "") &&
+      f.title === args.title
+  );
+  if (clash) {
+    throw duplicateTitle(args.course, args.title, folder ?? "");
   }
 
-  const folder = args.folder ? cleanPath(args.folder) || null : null;
+  const path = `${slugFor(args.course)}/${Date.now()}-${safeName(args.file.name)}`;
+  const bytes = new Uint8Array(await args.file.arrayBuffer());
 
-  const row = {
+  const row: CourseFile = {
     id: `up_${crypto.randomUUID().slice(0, 8)}_${Date.now().toString(36)}`,
     course: args.course,
     title: args.title,
@@ -307,26 +361,17 @@ export async function uploadFile(args: {
     source: "upload",
     storage_path: path,
     uploaded_by: args.uploadedBy,
+    uploaded_at: new Date().toISOString(),
     folder,
   };
 
-  const created = await rest<CourseFile[]>("files", {
-    method: "POST",
-    body: row,
-    prefer: "return=representation",
-  }).catch((error: unknown) => {
-    const message = error instanceof Error ? error.message : "";
-    if (message.includes("23505") || message.includes("duplicate key")) {
-      throw new Error(
-        `There is already a file called "${args.title}"${
-          folder ? ` in ${folder}` : ""
-        } on ${args.course}. Give it a different name, or remove the one that is there.`
-      );
-    }
-    throw error;
-  });
+  await saveIndexRows(
+    [...rows, row],
+    `feat(files): upload ${args.title} to ${args.course}`,
+    [{ path: `course-files/${path}`, content: bytes }]
+  );
 
-  return created[0] as CourseFile;
+  return row;
 }
 
 /**
@@ -337,11 +382,8 @@ export async function uploadFile(args: {
  * public folder with nothing pointing at it.
  */
 export async function deleteFile(id: string): Promise<void> {
-  const rows = await rest<(CourseFile & { storage_path: string | null })[]>(
-    `files?id=eq.${encodeURIComponent(id)}&select=*`
-  );
-
-  const row = rows?.[0];
+  const rows = await readIndexRows();
+  const row = rows.find((r) => r.id === id);
   if (!row) return;
 
   if (row.source !== "upload" || !row.storage_path) {
@@ -350,18 +392,11 @@ export async function deleteFile(id: string): Promise<void> {
     );
   }
 
-  const del = await storage(
-    `object/${BUCKET}/${row.storage_path
-      .split("/")
-      .map(encodeURIComponent)
-      .join("/")}`,
-    { method: "DELETE" }
+  await saveIndexRows(
+    rows.filter((r) => r.id !== id),
+    `feat(files): remove ${row.title} from ${row.course}`,
+    [{ path: `course-files/${row.storage_path}`, remove: true }]
   );
-  if (!del.ok && del.status !== 404) {
-    throw new Error(`The file could not be removed: ${del.status}`);
-  }
-
-  await rest(`files?id=eq.${encodeURIComponent(id)}`, { method: "DELETE" });
 }
 
 /**
@@ -371,30 +406,29 @@ export async function deleteFile(id: string): Promise<void> {
  * changing it would break the link, and the row in the index is the link.
  */
 export async function renameFile(id: string, title: string): Promise<void> {
-  await rest(`files?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: { title },
-  });
+  const rows = await readIndexRows();
+  const existing = rows.find((r) => r.id === id);
+  if (existing) {
+    await saveIndexRows(
+      rows.map((r) => (r.id === id ? { ...r, title } : r)),
+      `feat(files): rename ${id} to ${title}`
+    );
+    return;
+  }
+
+  // Archive files have no row until staff move or rename one. The row is an
+  // override: the scan still supplies the address, size and type.
+  const archive = archiveRow(id);
+  if (!archive) return;
+  await saveIndexRows(
+    [...rows, { ...archive, storage_path: null, title }],
+    `feat(files): rename ${id} to ${title}`
+  );
 }
 
-/** Makes sure the bucket exists. Safe to run again. */
+/** Makes sure the storage branch exists. Safe to run again. */
 export async function ensureBucket(): Promise<void> {
-  const head = await storage(`bucket/${BUCKET}`);
-  if (head.ok) return;
-
-  const create = await storage("bucket", {
-    method: "POST",
-    headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
-      id: BUCKET,
-      name: BUCKET,
-      public: true,
-      file_size_limit: MAX_UPLOAD_BYTES,
-    }),
-  });
-  if (!create.ok) {
-    throw new Error(`The bucket could not be created: ${await create.text()}`);
-  }
+  await ensureStorageBranch();
 }
 
 /* -------------------------------------------------------------- folders */
@@ -427,14 +461,11 @@ export async function getCourseFolders(course: string): Promise<string[]> {
   cacheLife("hours");
   cacheTag("files");
 
-  if (!isConfigured()) return [];
-
   try {
-    const rows = await rest<{ path: string }[]>(
-      `course_folders?course=eq.${encodeURIComponent(course)}&select=path`
-    );
-    return (rows ?? []).map((r) => r.path);
-  } catch {
+    const rows = await readFolderRows();
+    return rows.filter((row) => row.course === course).map((row) => row.path);
+  } catch (error) {
+    console.error("files: the GitHub folders index could not be read", error);
     return [];
   }
 }
@@ -452,18 +483,15 @@ export async function getFoldersByCourse(): Promise<Record<string, string[]>> {
   cacheTag("files");
 
   const out: Record<string, string[]> = {};
-  if (!isConfigured()) return out;
-
   try {
-    const rows = await rest<{ course: string; path: string }[]>(
-      "course_folders?select=course,path"
-    );
-    for (const row of rows ?? []) {
+    const rows = await readFolderRows();
+    for (const row of rows) {
       if (!out[row.course]) out[row.course] = [];
       out[row.course].push(row.path);
     }
     return out;
-  } catch {
+  } catch (error) {
+    console.error("files: the GitHub folders index could not be read", error);
     return out;
   }
 }
@@ -471,18 +499,44 @@ export async function getFoldersByCourse(): Promise<Record<string, string[]>> {
 /**
  * Put a file in a folder.
  *
- * The file does not move on disk and the object does not move in the
- * bucket. The index says where it is, and that is what a student is shown
- * and what a zip is built from. So a move is one column and it is instant.
+ * The file does not move on disk and the object does not move on the
+ * storage branch. The index says where it is, and that is what a student is
+ * shown and what a zip is built from. So a move is one field and it is
+ * instant.
  */
 export async function moveFileToFolder(
   id: string,
   folder: string
 ): Promise<void> {
-  await rest(`files?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: { folder: cleanPath(folder) || null },
-  });
+  const target = cleanPath(folder) || null;
+  const rows = await readIndexRows();
+  const existing = rows.find((r) => r.id === id) ?? null;
+  const base = existing ?? archiveRow(id);
+  if (!base) {
+    throw new Error("That file no longer exists. Refresh and try again.");
+  }
+
+  const candidate = existing
+    ? rows
+    : [...rows, { ...base, storage_path: null, folder: base.folder ?? null }];
+  const clash = mergeArchive(candidate).some(
+    (f) =>
+      f.id !== id &&
+      f.course === base.course &&
+      folderOf(f) === (target ?? "") &&
+      f.title === base.title
+  );
+  if (clash) {
+    throw duplicateTitle(base.course, base.title, target ?? "");
+  }
+
+  const next = existing
+    ? rows.map((r) => (r.id === id ? { ...r, folder: target } : r))
+    : candidate.map((r) => (r.id === id ? { ...r, folder: target } : r));
+  await saveIndexRows(
+    next,
+    `feat(files): move ${base.title} to ${target ?? "the top of " + base.course}`
+  );
   updateTag("files");
 }
 
@@ -491,15 +545,16 @@ export async function createFolder(course: string, path: string): Promise<void> 
   const clean = cleanPath(path);
   if (!clean) throw new Error("A folder needs a name.");
 
-  await rest("course_folders", {
-    method: "POST",
-    body: {
-      id: `fd_${crypto.randomUUID()}`,
-      course,
-      path: clean,
-    },
-    prefer: "resolution=merge-duplicates,return=minimal",
-  });
+  const rows = await readFolderRows();
+  if (!rows.some((row) => row.course === course && row.path === clean)) {
+    await saveFolderRows(
+      [
+        ...rows,
+        { id: `fd_${crypto.randomUUID()}`, course, path: clean },
+      ],
+      `feat(files): create folder ${course}/${clean}`
+    );
+  }
   updateTag("files");
 }
 
@@ -518,17 +573,25 @@ export async function createFolders(
   const clean = [
     ...new Set(paths.map((path) => cleanPath(path)).filter(Boolean)),
   ];
-  if (clean.length === 0) return;
-
-  await rest("course_folders", {
-    method: "POST",
-    body: clean.map((path) => ({
-      id: `fd_${crypto.randomUUID()}`,
-      course,
-      path,
-    })),
-    prefer: "resolution=ignore-duplicates,return=minimal",
-  });
+  if (clean.length > 0) {
+    const rows = await readFolderRows();
+    const existing = new Set(
+      rows.filter((row) => row.course === course).map((row) => row.path)
+    );
+    const added = clean
+      .filter((path) => !existing.has(path))
+      .map((path) => ({
+        id: `fd_${crypto.randomUUID()}`,
+        course,
+        path,
+      }));
+    if (added.length > 0) {
+      await saveFolderRows(
+        [...rows, ...added],
+        `feat(files): create folders in ${course}`
+      );
+    }
+  }
   updateTag("files");
 }
 
@@ -538,7 +601,7 @@ export async function createFolders(
  * A folder is a prefix on the files below it, not a row that owns them, so a
  * move rewrites the prefix on every file and every declared folder in the
  * subtree. The whole tree moves or none of it does: the collisions are all
- * checked before the first write.
+ * checked before the first write, and both indexes land in one commit.
  */
 async function relocateFolder(
   course: string,
@@ -554,16 +617,15 @@ async function relocateFolder(
     throw new Error("A folder cannot be moved inside itself.");
   }
 
-  type FileFolderRow = { id: string; title: string; folder: string | null };
-
-  const [files, folders] = await Promise.all([
-    rest<FileFolderRow[]>(
-      `files?course=eq.${encodeURIComponent(course)}&select=id,title,folder`
-    ),
-    rest<{ id: string; path: string }[]>(
-      `course_folders?course=eq.${encodeURIComponent(course)}&select=id,path`
-    ),
+  const [allFiles, allFolders] = await Promise.all([
+    readIndexRows(),
+    readFolderRows(),
   ]);
+  const courseFiles = allFiles.filter((row) => row.course === course);
+  const courseFolders = allFolders.filter((row) => row.course === course);
+  const effective = mergeArchive(courseFiles).filter(
+    (file) => file.course === course
+  );
 
   /*
    * Every folder that exists, whether staff declared it or a file implies
@@ -571,15 +633,16 @@ async function relocateFolder(
    * folder even when it has no row of its own.
    */
   const allFolders = new Set<string>();
-  for (const row of folders ?? []) {
+  for (const row of courseFolders) {
     for (const path of pathChain(row.path)) {
       if (path) allFolders.add(path);
     }
   }
-  for (const file of files ?? []) {
-    if (!file.folder) continue;
-    for (const path of pathChain(file.folder)) {
-      if (path) allFolders.add(path);
+  for (const file of effective) {
+    const path = folderOf(file);
+    if (!path) continue;
+    for (const segment of pathChain(path)) {
+      if (segment) allFolders.add(segment);
     }
   }
 
@@ -599,21 +662,20 @@ async function relocateFolder(
     );
   }
 
-  const movedFiles = (files ?? []).filter(
-    (file): file is FileFolderRow & { folder: string } =>
-      typeof file.folder === "string" && isUnder(file.folder, source)
+  const movedFiles = effective.filter((file) =>
+    isUnder(folderOf(file), source)
   );
   const movedIds = new Set(movedFiles.map((file) => file.id));
 
   // A file moved into a folder that already has the same title would break
   // the index's uniqueness rule halfway through the move.
   const occupied = new Set<string>();
-  for (const file of files ?? []) {
+  for (const file of effective) {
     if (movedIds.has(file.id)) continue;
-    occupied.add(`${file.folder ?? ""}\u0000${file.title}`);
+    occupied.add(`${folderOf(file)}\u0000${file.title}`);
   }
   for (const file of movedFiles) {
-    const folder = replaceRoot(file.folder, source, destination);
+    const folder = replaceRoot(folderOf(file), source, destination);
     const key = `${folder}\u0000${file.title}`;
     if (occupied.has(key)) {
       throw new Error(
@@ -638,36 +700,44 @@ async function relocateFolder(
     }
   }
 
+  const nextFiles = allFiles.slice();
   for (const file of movedFiles) {
-    await rest(`files?id=eq.${encodeURIComponent(file.id)}`, {
-      method: "PATCH",
-      body: { folder: replaceRoot(file.folder, source, destination) },
-    });
+    const folder = replaceRoot(folderOf(file), source, destination);
+    const index = nextFiles.findIndex((row) => row.id === file.id);
+    if (index >= 0) {
+      nextFiles[index] = { ...nextFiles[index], folder };
+    } else {
+      // An archive file that only existed through the scan needs a row now
+      // that its folder differs from the folder its address implies.
+      nextFiles.push({ ...file, folder });
+    }
   }
 
-  const movingFolders = (folders ?? []).filter((folder) =>
+  const movingFolders = courseFolders.filter((folder) =>
     isUnder(folder.path, source)
   );
-  for (const folder of movingFolders) {
-    await rest(`course_folders?id=eq.${encodeURIComponent(folder.id)}`, {
-      method: "PATCH",
-      body: { path: replaceRoot(folder.path, source, destination) },
-    });
-  }
+  const nextFolders = allFolders.map((folder) =>
+    folder.course === course && isUnder(folder.path, source)
+      ? { ...folder, path: replaceRoot(folder.path, source, destination) }
+      : folder
+  );
 
   // A folder that only existed because files were in it has no row to move.
   if (!movingFolders.some((folder) => folder.path === source)) {
-    await rest("course_folders", {
-      method: "POST",
-      body: {
-        id: `fd_${crypto.randomUUID()}`,
-        course,
-        path: destination,
-      },
-      prefer: "resolution=merge-duplicates,return=minimal",
+    nextFolders.push({
+      id: `fd_${crypto.randomUUID()}`,
+      course,
+      path: destination,
     });
   }
 
+  await commitStorage(
+    [
+      { path: STORAGE_INDEX.files, content: jsonText(nextFiles) },
+      { path: STORAGE_INDEX.folders, content: jsonText(nextFolders) },
+    ],
+    `feat(files): move folder ${course}/${source} to ${destination}`
+  );
   updateTag("files");
 }
 
@@ -727,37 +797,39 @@ export async function deleteFolder(course: string, path: string): Promise<void> 
   const target = cleanPath(path);
   if (!target) throw new Error("The top of the course cannot be removed.");
 
-  const files = await rest<{ id: string; folder: string | null }[]>(
-    `files?course=eq.${encodeURIComponent(course)}&select=id,folder`
-  );
-  const occupied = (files ?? []).some(
-    (file) =>
-      typeof file.folder === "string" && isUnder(file.folder, target)
-  );
+  const [files, folders] = await Promise.all([
+    readIndexRows(),
+    readFolderRows(),
+  ]);
+  const occupied = mergeArchive(
+    files.filter((file) => file.course === course)
+  ).some((file) => isUnder(folderOf(file), target));
   if (occupied) {
     throw new Error(
       "That folder still has files in it. Move them out first, or remove them."
     );
   }
 
-  const folders = await rest<{ id: string; path: string }[]>(
-    `course_folders?course=eq.${encodeURIComponent(course)}&select=id,path`
-  );
   /*
    * The folder itself may not have a row: a parent can exist only because a
    * child path was declared. Any row below the target, including one of
    * those implicit parents' children, means this is not a leaf.
    */
-  const hasChildFolder = (folders ?? []).some(
-    (folder) => folder.path !== target && isUnder(folder.path, target)
+  const hasChildFolder = folders.some(
+    (folder) =>
+      folder.course === course &&
+      folder.path !== target &&
+      isUnder(folder.path, target)
   );
   if (hasChildFolder) {
     throw new Error("That folder has folders inside it. Empty them first.");
   }
 
-  await rest(
-    `course_folders?course=eq.${encodeURIComponent(course)}&path=eq.${encodeURIComponent(target)}`,
-    { method: "DELETE" }
+  await saveFolderRows(
+    folders.filter(
+      (folder) => !(folder.course === course && folder.path === target)
+    ),
+    `feat(files): remove folder ${course}/${target}`
   );
   updateTag("files");
 }
