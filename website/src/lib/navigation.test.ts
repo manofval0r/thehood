@@ -15,7 +15,13 @@ describe("public navigation groups", () => {
     ).toEqual([
       {
         label: "Courses",
-        children: ["All courses", "Timetable", "Assessments", "Registration"],
+        children: [
+          "All courses",
+          "Timetable",
+          "Assessments",
+          "Registration",
+          "Assignments",
+        ],
       },
       { label: "Study", children: ["Tools", "Resources"] },
       {
@@ -31,6 +37,7 @@ describe("public navigation groups", () => {
     ["/view/cyb305-course-overview", "Courses"],
     ["/timetable", "Courses"],
     ["/assessments", "Courses"],
+    ["/assignments", "Courses"],
     ["/tools/ftk-imager", "Study"],
     ["/resources", "Study"],
     ["/bulletin", "Campus"],
