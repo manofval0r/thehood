@@ -45,6 +45,13 @@ sign-in and all Supabase-backed features stay down until that project is
 restored or a replacement is connected. Course pages, viewers, search, file
 counts and videos work from GitHub storage alone.
 
+Applied 2026-12-24: the `storage` branch exists with empty
+`index/files.json`, `index/folders.json` and `index/videos.json`;
+`GITHUB_STORAGE_TOKEN` is set in Vercel Production and Preview; production
+build `10wlj8cei` is Ready. Public course pages, viewers, search, bulletin,
+timetable and tools return 200. Admin file APIs return 401 and `/api/updates`
+returns 500 because the Supabase project is unreachable.
+
 ## Assignment creation — current and planned
 
 **Now (2026-11):** creation is fully public. Anyone can set an assignment,
