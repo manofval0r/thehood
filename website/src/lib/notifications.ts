@@ -2,6 +2,7 @@ import "server-only";
 
 import webpush from "web-push";
 import { rest } from "@/lib/rest";
+import { getAllFiles, type CourseFile } from "@/lib/files";
 import { kindIsEnabled } from "@/lib/notification-settings";
 import { ACADEMIC_CALENDAR_EVENTS } from "@/lib/calendar";
 import { COURSES } from "@/lib/resources";
@@ -446,17 +447,16 @@ export async function changesSince(
   const out: Update[] = [];
   const stamp = since.toISOString();
 
-  // New or changed course material.
-  const files = await rest<
-    {
-      id: string;
-      course: string;
-      title: string;
-      type: string;
-      uploaded_at: string;
-      source: string;
-    }[]
-  >(`files?uploaded_at=gte.${stamp}&select=id,course,title,type,uploaded_at,source&order=uploaded_at.desc&limit=50`);
+  // New or changed course material. The file index lives on the GitHub
+  // storage branch rather than in Postgres, so this asks the same function
+  // the course pages ask.
+  const files = (await getAllFiles())
+    .filter(
+      (f): f is CourseFile & { uploaded_at: string } =>
+        typeof f.uploaded_at === "string" && f.uploaded_at >= stamp
+    )
+    .sort((a, b) => b.uploaded_at.localeCompare(a.uploaded_at))
+    .slice(0, 50);
 
   for (const f of files) {
     if (options.course && f.course !== options.course) continue;
