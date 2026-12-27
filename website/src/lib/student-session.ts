@@ -1,7 +1,7 @@
 import "server-only";
 
 import { cookies } from "next/headers";
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import {
   readStudentToken,
   sealStudentToken,
@@ -34,12 +34,14 @@ export async function verifyRosterIdentity(
   const normalized = normalizeMatric(matric);
   if (!normalized || !surname.trim()) return null;
 
-  const rows = await rest<RosterIdentity[]>(
-    `roster?matric=eq.${encodeURIComponent(
-      normalized
-    )}&select=matric,name,course&limit=10`
-  );
-  const row = (rows ?? []).find((candidate) =>
+  const sql = getSql();
+  const rows = await sql<RosterIdentity[]>`
+    select matric, name, course
+    from roster
+    where matric = ${normalized}
+    limit 10
+  `;
+  const row = rows.find((candidate) =>
     matchesRosterIdentity(candidate, normalized, surname)
   );
   return row ? { matric: row.matric, name: row.name } : null;

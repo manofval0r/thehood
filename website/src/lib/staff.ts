@@ -9,7 +9,7 @@ import {
   scryptSync,
   timingSafeEqual,
 } from "node:crypto";
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import {
   PERMISSIONS,
   type Permission,
@@ -158,45 +158,64 @@ function toMember(row: StaffRow): StaffMember {
 
 /** Everyone, for a super admin. */
 export async function listStaff(): Promise<StaffMember[]> {
-  const rows = await rest<StaffRow[]>(`staff?select=${SELECT}&order=name`);
-  return (rows ?? []).map(toMember);
+  const sql = getSql();
+  const rows = await sql<StaffRow[]>`
+    select id, name, email, role, status, permissions, added_by, added_by_name,
+           reviewed_by, reviewed_at, revoked_at, revoked_reason,
+           created_at, last_seen_at, code_visible_until
+    from staff
+    order by name asc
+  `;
+  return rows.map(toMember);
 }
 
 /** The people one admin added, with their codes readable if still in window. */
 export async function listAddedBy(adderId: string): Promise<StaffMember[]> {
-  const rows = await rest<StaffRow[]>(
-    `staff?added_by=eq.${encodeURIComponent(adderId)}&select=${SELECT}&order=created_at.desc`
-  );
-  return (rows ?? []).map(toMember);
+  const sql = getSql();
+  const rows = await sql<StaffRow[]>`
+    select id, name, email, role, status, permissions, added_by, added_by_name,
+           reviewed_by, reviewed_at, revoked_at, revoked_reason,
+           created_at, last_seen_at, code_visible_until
+    from staff
+    where added_by = ${adderId}
+    order by created_at desc
+  `;
+  return rows.map(toMember);
 }
 
 /** The queue of people waiting for a super admin. */
 export async function listPending(): Promise<StaffMember[]> {
-  const rows = await rest<StaffRow[]>(
-    `staff?status=eq.pending&select=${SELECT}&order=created_at`
-  );
-  return (rows ?? []).map(toMember);
+  const sql = getSql();
+  const rows = await sql<StaffRow[]>`
+    select id, name, email, role, status, permissions, added_by, added_by_name,
+           reviewed_by, reviewed_at, revoked_at, revoked_reason,
+           created_at, last_seen_at, code_visible_until
+    from staff
+    where status = 'pending'
+    order by created_at asc
+  `;
+  return rows.map(toMember);
 }
 
 export async function getStaff(
   id: string
 ): Promise<(StaffMember & { secret_hash: string; code_cipher: string | null }) | undefined> {
-  const rows = await rest<StaffRow[]>(
-    `staff?id=eq.${encodeURIComponent(id)}&select=*&limit=1`
-  );
-  const row = rows?.[0];
-  if (!row) return undefined;
-  return row;
+  const sql = getSql();
+  const rows = await sql<StaffRow[]>`
+    select * from staff where id = ${id} limit 1
+  `;
+  return rows[0];
 }
 
 /** One person, by the name they sign in with. */
 export async function findStaff(
   name: string
 ): Promise<(StaffMember & { secret_hash: string }) | undefined> {
-  const rows = await rest<(StaffMember & { secret_hash: string })[]>(
-    `staff?name=eq.${encodeURIComponent(name)}&select=*&limit=1`
-  );
-  const row = rows?.[0];
+  const sql = getSql();
+  const rows = await sql<(StaffMember & { secret_hash: string })[]>`
+    select * from staff where name = ${name} limit 1
+  `;
+  const row = rows[0];
   if (!row) return undefined;
   return { ...row, permissions: (row.permissions ?? []) as Permission[] };
 }
@@ -219,21 +238,17 @@ export async function requestStaff(args: {
   role?: StaffRole;
 }): Promise<StaffMember> {
   const id = `st_${randomUUID().slice(0, 8)}`;
-
-  const rows = await rest<StaffRow[]>(`staff?select=${SELECT}`, {
-    method: "POST",
-    body: {
-      id,
-      name: args.name,
-      email: args.email?.trim() || null,
-      role: args.role ?? "admin",
-      status: "pending",
-      permissions: args.permissions,
-      added_by: args.addedBy,
-      added_by_name: args.addedByName,
-    },
-    prefer: "return=representation",
-  });
+  const sql = getSql();
+  const rows = await sql<StaffRow[]>`
+    insert into staff (id, name, email, role, status, permissions, added_by, added_by_name)
+    values (
+      ${id}, ${args.name}, ${args.email?.trim() || null}, ${args.role ?? "admin"},
+      'pending', ${args.permissions}, ${args.addedBy}, ${args.addedByName}
+    )
+    returning id, name, email, role, status, permissions, added_by, added_by_name,
+              reviewed_by, reviewed_at, revoked_at, revoked_reason,
+              created_at, last_seen_at, code_visible_until
+  `;
 
   return toMember(rows[0]);
 }
@@ -250,21 +265,22 @@ export async function approveStaff(
 ): Promise<{ member: StaffMember; code: string }> {
   const code = generateCode();
   const until = new Date(Date.now() + CODE_WINDOW_HOURS * 3600 * 1000).toISOString();
+  const now = new Date().toISOString();
+  const sql = getSql();
 
-  const rows = await rest<StaffRow[]>(`staff?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: {
-      status: "active",
-      secret_hash: hashSecret(code),
-      code_cipher: encryptCode(code),
-      code_visible_until: until,
-      reviewed_by: by.id,
-      reviewed_at: new Date().toISOString(),
-      revoked_at: null,
-      revoked_reason: null,
-    },
-    prefer: "return=representation",
-  });
+  const rows = await sql<StaffRow[]>`
+    update staff
+    set status = 'active',
+        secret_hash = ${hashSecret(code)},
+        code_cipher = ${encryptCode(code)},
+        code_visible_until = ${until},
+        reviewed_by = ${by.id},
+        reviewed_at = ${now},
+        revoked_at = ${null},
+        revoked_reason = ${null}
+    where id = ${id}
+    returning *
+  `;
 
   await writeAudit({
     actor: by,
@@ -284,17 +300,18 @@ export async function rejectStaff(
   reason?: string
 ): Promise<void> {
   const member = await getStaff(id);
-  await rest(`staff?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: {
-      status: "rejected",
-      reviewed_by: by.id,
-      reviewed_at: new Date().toISOString(),
-      secret_hash: hashSecret(generateCode()),
-      code_cipher: null,
-      code_visible_until: null,
-    },
-  });
+  const sql = getSql();
+  const now = new Date().toISOString();
+  await sql`
+    update staff
+    set status = 'rejected',
+        reviewed_by = ${by.id},
+        reviewed_at = ${now},
+        secret_hash = ${hashSecret(generateCode())},
+        code_cipher = ${null},
+        code_visible_until = ${null}
+    where id = ${id}
+  `;
   await writeAudit({
     actor: by,
     action: "rejected",
@@ -311,16 +328,17 @@ export async function revokeStaff(
   reason?: string
 ): Promise<void> {
   const member = await getStaff(id);
-  await rest(`staff?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: {
-      status: "revoked",
-      revoked_at: new Date().toISOString(),
-      revoked_reason: reason?.trim() || null,
-      code_cipher: null,
-      code_visible_until: null,
-    },
-  });
+  const sql = getSql();
+  const now = new Date().toISOString();
+  await sql`
+    update staff
+    set status = 'revoked',
+        revoked_at = ${now},
+        revoked_reason = ${reason?.trim() || null},
+        code_cipher = ${null},
+        code_visible_until = ${null}
+    where id = ${id}
+  `;
   await writeAudit({
     actor: by,
     action: "revoked",
@@ -337,18 +355,18 @@ export async function reinstateStaff(
 ): Promise<{ member: StaffMember; code: string }> {
   const code = generateCode();
   const until = new Date(Date.now() + CODE_WINDOW_HOURS * 3600 * 1000).toISOString();
-  const rows = await rest<StaffRow[]>(`staff?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: {
-      status: "active",
-      secret_hash: hashSecret(code),
-      code_cipher: encryptCode(code),
-      code_visible_until: until,
-      revoked_at: null,
-      revoked_reason: null,
-    },
-    prefer: "return=representation",
-  });
+  const sql = getSql();
+  const rows = await sql<StaffRow[]>`
+    update staff
+    set status = 'active',
+        secret_hash = ${hashSecret(code)},
+        code_cipher = ${encryptCode(code)},
+        code_visible_until = ${until},
+        revoked_at = ${null},
+        revoked_reason = ${null}
+    where id = ${id}
+    returning *
+  `;
   await writeAudit({
     actor: by,
     action: "reinstated",
@@ -366,10 +384,8 @@ export async function setPermissions(
   by: { id: string; name: string }
 ): Promise<void> {
   const member = await getStaff(id);
-  await rest(`staff?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: { permissions },
-  });
+  const sql = getSql();
+  await sql`update staff set permissions = ${permissions} where id = ${id}`;
   await writeAudit({
     actor: by,
     action: "permissions",
@@ -386,10 +402,8 @@ export async function setRole(
   by: { id: string; name: string }
 ): Promise<void> {
   const member = await getStaff(id);
-  await rest(`staff?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: { role },
-  });
+  const sql = getSql();
+  await sql`update staff set role = ${role} where id = ${id}`;
   await writeAudit({
     actor: by,
     action: "role",
@@ -405,7 +419,8 @@ export async function removeStaff(
   by: { id: string; name: string }
 ): Promise<void> {
   const member = await getStaff(id);
-  await rest(`staff?id=eq.${encodeURIComponent(id)}`, { method: "DELETE" });
+  const sql = getSql();
+  await sql`delete from staff where id = ${id}`;
   await writeAudit({
     actor: by,
     action: "removed",
@@ -417,10 +432,9 @@ export async function removeStaff(
 
 /** Note that somebody was here. */
 export async function touchStaff(id: string): Promise<void> {
-  await rest(`staff?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: { last_seen_at: new Date().toISOString() },
-  });
+  const sql = getSql();
+  const now = new Date().toISOString();
+  await sql`update staff set last_seen_at = ${now} where id = ${id}`;
 }
 
 /**
@@ -438,10 +452,10 @@ export async function readCode(
   if (!member.code_cipher) return { code: null, reason: "none" };
 
   if (!member.code_visible_until || new Date(member.code_visible_until) <= new Date()) {
-    await rest(`staff?id=eq.${encodeURIComponent(id)}`, {
-      method: "PATCH",
-      body: { code_cipher: null, code_visible_until: null },
-    });
+    const sql = getSql();
+    await sql`
+      update staff set code_cipher = ${null}, code_visible_until = ${null} where id = ${id}
+    `;
     return { code: null, reason: "expired" };
   }
 
@@ -458,14 +472,14 @@ export async function reissueCode(
   const code = generateCode();
   const until = new Date(Date.now() + CODE_WINDOW_HOURS * 3600 * 1000).toISOString();
   const member = await getStaff(id);
-  await rest(`staff?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: {
-      secret_hash: hashSecret(code),
-      code_cipher: encryptCode(code),
-      code_visible_until: until,
-    },
-  });
+  const sql = getSql();
+  await sql`
+    update staff
+    set secret_hash = ${hashSecret(code)},
+        code_cipher = ${encryptCode(code)},
+        code_visible_until = ${until}
+    where id = ${id}
+  `;
   await writeAudit({
     actor: by,
     action: "reissued",
@@ -490,10 +504,10 @@ export interface AuditEntry {
 }
 
 export async function listAudit(limit = 100): Promise<AuditEntry[]> {
-  const rows = await rest<AuditEntry[]>(
-    `staff_audit?select=*&order=at.desc&limit=${limit}`
-  );
-  return rows ?? [];
+  const sql = getSql();
+  return sql<AuditEntry[]>`
+    select * from staff_audit order by at desc limit ${limit}
+  `;
 }
 
 /** Write an entry into the audit log. */
@@ -504,18 +518,14 @@ export async function writeAudit(entry: {
   targetName?: string;
   detail?: string | null;
 }): Promise<void> {
-  await rest("staff_audit", {
-    method: "POST",
-    body: {
-      actor_id: entry.actor.id,
-      actor_name: entry.actor.name,
-      action: entry.action,
-      target_id: entry.targetId ?? null,
-      target_name: entry.targetName ?? null,
-      detail: entry.detail ?? null,
-    },
-    prefer: "return=minimal",
-  });
+  const sql = getSql();
+  await sql`
+    insert into staff_audit (actor_id, actor_name, action, target_id, target_name, detail)
+    values (
+      ${entry.actor.id}, ${entry.actor.name}, ${entry.action},
+      ${entry.targetId ?? null}, ${entry.targetName ?? null}, ${entry.detail ?? null}
+    )
+  `;
 }
 
 /* ----------------------------------------------------------- authority */

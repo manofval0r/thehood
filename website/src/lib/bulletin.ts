@@ -1,6 +1,6 @@
 import "server-only";
 
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import { ACADEMIC_CALENDAR_EVENTS } from "@/lib/calendar";
 import { classesInWindow } from "@/lib/notifications";
 import { lagosDay } from "@/lib/session-dates";
@@ -135,9 +135,9 @@ function occurrenceOverride(row: OverrideRow): ClassOccurrenceOverride {
   };
 }
 
-async function safeRows<T>(query: string): Promise<T[]> {
+async function safeQuery<T extends object>(fn: () => Promise<T[]>): Promise<T[]> {
   try {
-    return (await rest<T[]>(query)) ?? [];
+    return await fn();
   } catch {
     return [];
   }
@@ -208,10 +208,11 @@ function academicItems(now: Date): BulletinItem[] {
 }
 
 async function outlookHealth() {
-  const rows = await safeRows<{
+  const sql = getSql();
+  const rows = await safeQuery<{
     sync_status: "pending" | "ok" | "error";
     synced_at: string | null;
-  }>("calendar_connections?provider=eq.outlook&select=sync_status,synced_at&limit=1");
+  }>(() => sql`select sync_status, synced_at from calendar_connections where provider = 'outlook' limit 1`);
   const row = rows[0];
   if (!row) return { status: "not_configured" as const, lastSyncedAt: null };
   if (row.sync_status === "error") {
@@ -233,34 +234,31 @@ export async function getBulletinFeed(options: {
   const from = new Date(now.getTime() - 14 * 86400000).toISOString();
   const to = new Date(now.getTime() + 60 * 86400000).toISOString();
 
+  const sql = getSql();
   const [admin, outlook, overrides, rsvps, assessments, health] =
     await Promise.all([
-      safeRows<BulletinRow>(
-        "bulletin_items?select=*&order=pinned.desc,starts_at.asc,published_at.desc"
+      safeQuery<BulletinRow>(() =>
+        sql`select * from bulletin_items order by pinned desc, starts_at asc, published_at desc`
       ),
-      safeRows<OutlookRow>(
-        `outlook_events?starts_at=gte.${encodeURIComponent(
-          from
-        )}&starts_at=lte.${encodeURIComponent(to)}&select=*&order=starts_at`
+      safeQuery<OutlookRow>(() =>
+        sql`select * from outlook_events where starts_at >= ${from} and starts_at <= ${to} order by starts_at asc`
       ),
-      safeRows<OverrideRow>(
-        "class_occurrence_overrides?select=*&order=updated_at.desc"
+      safeQuery<OverrideRow>(() =>
+        sql`select * from class_occurrence_overrides order by updated_at desc`
       ),
-      safeRows<{ bulletin_id: string; matric: string; response: RsvpResponse }>(
-        "bulletin_rsvps?select=bulletin_id,matric,response"
+      safeQuery<{ bulletin_id: string; matric: string; response: RsvpResponse }>(() =>
+        sql`select bulletin_id, matric, response from bulletin_rsvps`
       ),
       options.student
-        ? safeRows<{
+        ? safeQuery<{
             id: string;
             title: string;
             type: "exam" | "test" | "assignment";
             course_code: string;
             due_at: string;
             student_id: string;
-          }>(
-            `assessments?student_id=eq.${encodeURIComponent(
-              options.student.matric
-            )}&select=id,title,type,course_code,due_at,student_id`
+          }>(() =>
+            sql`select id, title, type, course_code, due_at, student_id from assessments where student_id = ${options.student!.matric}`
           )
         : Promise.resolve([]),
       outlookHealth(),
@@ -301,19 +299,16 @@ export async function getBulletinMeeting(id: string): Promise<{
   url: string;
   startsAt: string | null;
 } | null> {
+  const sql = getSql();
   if (id.startsWith("outlook:")) {
     const externalId = id.slice("outlook:".length);
-    const events = await safeRows<OutlookRow>(
-      `outlook_events?external_id=eq.${encodeURIComponent(
-        externalId
-      )}&select=*&limit=1`
+    const events = await safeQuery<OutlookRow>(() =>
+      sql`select * from outlook_events where external_id = ${externalId} limit 1`
     );
     const event = events[0];
     if (!event) return null;
-    const overrides = await safeRows<OverrideRow>(
-      `class_occurrence_overrides?source_event_id=eq.${encodeURIComponent(
-        externalId
-      )}&status=eq.active&select=*&order=updated_at.desc&limit=1`
+    const overrides = await safeQuery<OverrideRow>(() =>
+      sql`select * from class_occurrence_overrides where source_event_id = ${externalId} and status = 'active' order by updated_at desc limit 1`
     );
     const occurrence = effectiveOccurrence(
       outlookEvent(event),
@@ -329,10 +324,8 @@ export async function getBulletinMeeting(id: string): Promise<{
     };
   }
 
-  const rows = await safeRows<BulletinRow>(
-    `bulletin_items?id=eq.${encodeURIComponent(
-      id
-    )}&status=eq.published&select=*&limit=1`
+  const rows = await safeQuery<BulletinRow>(() =>
+    sql`select * from bulletin_items where id = ${id} and status = 'published' limit 1`
   );
   const row = rows[0];
   if (!row?.meeting_url) return null;
@@ -344,36 +337,32 @@ export async function upsertBulletinRsvp(
   matric: string,
   response: RsvpResponse
 ): Promise<void> {
-  const items = await safeRows<{ id: string; rsvp_enabled: boolean; status: string }>(
-    `bulletin_items?id=eq.${encodeURIComponent(
-      bulletinId
-    )}&select=id,rsvp_enabled,status&limit=1`
+  const sql = getSql();
+  const items = await safeQuery<{ id: string; rsvp_enabled: boolean; status: string }>(() =>
+    sql`select id, rsvp_enabled, status from bulletin_items where id = ${bulletinId} limit 1`
   );
   const item = items[0];
   if (!item || !item.rsvp_enabled || item.status !== "published") {
     throw new Error("This event is not accepting responses.");
   }
 
-  await rest("bulletin_rsvps?on_conflict=bulletin_id,matric", {
-    method: "POST",
-    body: {
-      bulletin_id: bulletinId,
-      matric,
-      response,
-      responded_at: new Date().toISOString(),
-    },
-    prefer: "resolution=merge-duplicates,return=minimal",
-  });
+  const now = new Date().toISOString();
+  await sql`
+    insert into bulletin_rsvps (bulletin_id, matric, response, responded_at)
+    values (${bulletinId}, ${matric}, ${response}, ${now})
+    on conflict (bulletin_id, matric) do update
+      set response = excluded.response,
+          responded_at = excluded.responded_at
+  `;
 }
 
 export async function getBulletinRsvpSummary(
   bulletinId: string,
   studentMatric?: string | null
 ): Promise<RsvpSummary> {
-  const rows = await safeRows<{ matric: string; response: RsvpResponse }>(
-    `bulletin_rsvps?bulletin_id=eq.${encodeURIComponent(
-      bulletinId
-    )}&select=matric,response`
+  const sql = getSql();
+  const rows = await safeQuery<{ matric: string; response: RsvpResponse }>(() =>
+    sql`select matric, response from bulletin_rsvps where bulletin_id = ${bulletinId}`
   );
   return {
     ...rsvpCounts(rows),
@@ -382,14 +371,15 @@ export async function getBulletinRsvpSummary(
 }
 
 export async function getRsvpNames(bulletinId: string) {
-  const rows = await safeRows<{ matric: string; response: RsvpResponse }>(
-    `bulletin_rsvps?bulletin_id=eq.${encodeURIComponent(
-      bulletinId
-    )}&select=matric,response`
-  );
-  const roster = await safeRows<{ matric: string; name: string }>(
-    "roster?select=matric,name"
-  );
+  const sql = getSql();
+  const [rows, roster] = await Promise.all([
+    safeQuery<{ matric: string; response: RsvpResponse }>(() =>
+      sql`select matric, response from bulletin_rsvps where bulletin_id = ${bulletinId}`
+    ),
+    safeQuery<{ matric: string; name: string }>(() =>
+      sql`select matric, name from roster`
+    ),
+  ]);
   const names = new Map(roster.map((row) => [row.matric, row.name]));
   return rows.map((row) => ({
     matric: row.matric,

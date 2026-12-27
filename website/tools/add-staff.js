@@ -9,6 +9,8 @@
 const fs = require("fs");
 const path = require("path");
 const crypto = require("crypto");
+const _pg = require("postgres");
+const postgres = _pg.default || _pg;
 
 const ROOT = path.join(__dirname, "..");
 
@@ -17,7 +19,16 @@ function env(name) {
   if (fs.existsSync(file)) {
     for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
       const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
-      if (m && !process.env[m[1]]) process.env[m[1]] = m[2];
+      if (m && !process.env[m[1]]) {
+        let val = m[2].trim();
+        if (
+          (val.startsWith('"') && val.endsWith('"')) ||
+          (val.startsWith("'") && val.endsWith("'"))
+        ) {
+          val = val.slice(1, -1);
+        }
+        process.env[m[1]] = val;
+      }
     }
   }
   const value = process.env[name];
@@ -28,8 +39,7 @@ function env(name) {
   return value;
 }
 
-const URL_BASE = env("SUPABASE_URL");
-const KEY = env("SUPABASE_SERVICE_ROLE_KEY");
+const DATABASE_URL = env("DATABASE_URL");
 
 /** The same shape the site uses: scrypt, stored as "salt:hash" in hex. */
 function hashSecret(secret) {
@@ -62,34 +72,35 @@ async function main() {
   }
 
   const code = generateCode();
-
-  const res = await fetch(`${URL_BASE}/rest/v1/staff?select=id,name`, {
-    method: "POST",
-    headers: {
-      apikey: KEY,
-      Authorization: `Bearer ${KEY}`,
-      "Content-Type": "application/json",
-      Prefer: "return=representation",
-    },
-    body: JSON.stringify({
-      id: `st_${crypto.randomUUID().slice(0, 8)}`,
-      name,
-      email: email || null,
-      secret_hash: hashSecret(code),
-      active: true,
-    }),
+  const isLocal = /localhost|127\.0\.0\.1/.test(DATABASE_URL);
+  const sql = postgres(DATABASE_URL, {
+    prepare: false,
+    max: 1,
+    ssl: isLocal ? false : "require",
   });
 
-  if (!res.ok) {
-    console.error("FAIL: " + (await res.text()));
-    process.exit(1);
-  }
+  try {
+    const rows = await sql`
+      insert into staff (id, name, email, secret_hash, role, status, permissions)
+      values (
+        ${`st_${crypto.randomUUID().slice(0, 8)}`},
+        ${name},
+        ${email || null},
+        ${hashSecret(code)},
+        'super',
+        'active',
+        ${["attendance", "files", "roster", "staff"]}
+      )
+      returning id, name
+    `;
 
-  const row = await res.json();
-  console.log(`\n  ${row[0].name} can sign in with this code:\n`);
-  console.log(`      ${code}\n`);
-  console.log("  It is shown once. Only a hash of it is kept, so it cannot be");
-  console.log("  read back. Give it to them now, and put it somewhere safe.\n");
+    console.log(`\n  ${rows[0].name} can sign in with this code:\n`);
+    console.log(`      ${code}\n`);
+    console.log("  It is shown once. Only a hash of it is kept, so it cannot be");
+    console.log("  read back. Give it to them now, and put it somewhere safe.\n");
+  } finally {
+    await sql.end();
+  }
 }
 
 main().catch((e) => {

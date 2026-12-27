@@ -1,7 +1,7 @@
 import "server-only";
 
 import { cacheLife, cacheTag, updateTag } from "next/cache";
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 
 /**
  * Which pages the site shows anybody at all.
@@ -63,10 +63,11 @@ export async function getDisabledPages(scope: PageScope): Promise<string[]> {
 
   const key = keyFor(scope);
   try {
-    const rows = await rest<{ value: string }[]>(
-      `app_config?key=eq.${encodeURIComponent(key)}&select=value`
-    );
-    const raw = rows?.[0]?.value;
+    const sql = getSql();
+    const rows = await sql<{ value: string }[]>`
+      select value from app_config where key = ${key} limit 1
+    `;
+    const raw = rows[0]?.value;
     if (!raw) return [];
     const parsed = JSON.parse(raw) as string[];
     const valid = scope === "public" ? PUBLIC_PAGES : ADMIN_PAGES;
@@ -98,14 +99,14 @@ export async function setPageEnabled(
   if (enabled) disabled.delete(path);
   else disabled.add(path);
 
-  await rest("app_config?on_conflict=key", {
-    method: "POST",
-    body: {
-      key: keyFor(scope),
-      value: JSON.stringify([...disabled]),
-    },
-    prefer: "resolution=merge-duplicates,return=minimal",
-  });
+  const sql = getSql();
+  const key = keyFor(scope);
+  const val = JSON.stringify([...disabled]);
+  await sql`
+    insert into app_config (key, value)
+    values (${key}, ${val})
+    on conflict (key) do update set value = excluded.value
+  `;
 
   updateTag(scope === "public" ? "pages-off-public" : "pages-off-admin");
 }

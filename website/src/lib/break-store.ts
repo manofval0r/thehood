@@ -1,7 +1,7 @@
 import "server-only";
 
 import { cacheLife, cacheTag, updateTag } from "next/cache";
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import { MAX_BREAK_MIN, type BreakSetting } from "@/lib/breaks";
 
 /**
@@ -31,10 +31,12 @@ export async function getAllBreaks(): Promise<BreakSetting[]> {
   cacheTag("schedule");
 
   try {
-    const rows = await rest<BreakRow[]>(
-      "session_breaks?select=course,day_index,start_min,break_min"
-    );
-    return (rows ?? []).map((r) => ({
+    const sql = getSql();
+    const rows = await sql<BreakRow[]>`
+      select course, day_index, start_min, break_min
+      from session_breaks
+    `;
+    return rows.map((r) => ({
       course: r.course,
       dayIndex: r.day_index,
       startMin: r.start_min,
@@ -63,18 +65,16 @@ export async function setBreak(args: {
     Math.min(Math.round(args.breakMin), MAX_BREAK_MIN)
   );
 
-  await rest("session_breaks?on_conflict=course,day_index,start_min", {
-    method: "POST",
-    body: {
-      course: args.course,
-      day_index: args.dayIndex,
-      start_min: args.startMin,
-      break_min: breakMin,
-      updated_by: args.by ?? null,
-      updated_at: new Date().toISOString(),
-    },
-    prefer: "resolution=merge-duplicates,return=minimal",
-  });
+  const sql = getSql();
+  const now = new Date().toISOString();
+  await sql`
+    insert into session_breaks (course, day_index, start_min, break_min, updated_by, updated_at)
+    values (${args.course}, ${args.dayIndex}, ${args.startMin}, ${breakMin}, ${args.by ?? null}, ${now})
+    on conflict (course, day_index, start_min) do update
+      set break_min = excluded.break_min,
+          updated_by = excluded.updated_by,
+          updated_at = excluded.updated_at
+  `;
 
   updateTag("schedule");
 }

@@ -8,7 +8,7 @@ import {
 import { listAcks, listPendingAnnouncements } from "@/lib/announcements";
 import { currentStaff } from "@/lib/admin-session";
 import { isSuper } from "@/lib/staff";
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import { unmarkedClassesByCourse } from "@/lib/attendance-db";
 import { getCtfEvents } from "@/lib/events";
 
@@ -122,10 +122,11 @@ export async function GET(request: Request) {
 
 /** How many people are waiting to be approved. */
 async function staffPending(): Promise<number> {
-  const rows = await rest<{ id: string }[]>(
-    "staff?status=eq.pending&select=id"
-  );
-  return rows?.length ?? 0;
+  const sql = getSql();
+  const rows = await sql<{ id: string }[]>`
+    select id from staff where status = 'pending'
+  `;
+  return rows.length;
 }
 
 /**
@@ -150,9 +151,10 @@ async function systemHealth(
   }
 
   try {
-    const rows = await rest<{ n: number }[]>(
-      "notifications_sent?select=id&limit=1"
-    );
+    const sql = getSql();
+    const rows = await sql<{ id: number }[]>`
+      select id from notifications_sent limit 1
+    `;
     storage = Array.isArray(rows);
   } catch {
     storage = false;

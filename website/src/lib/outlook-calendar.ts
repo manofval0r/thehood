@@ -1,6 +1,6 @@
 import "server-only";
 
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import {
   decryptOutlookToken,
   encryptOutlookToken,
@@ -109,37 +109,44 @@ export async function storeOutlookConnection(args: {
   const expiresAt = new Date(
     Date.now() + Math.max(60, args.token.expires_in - 60) * 1000
   ).toISOString();
-  await rest("calendar_connections?on_conflict=provider", {
-    method: "POST",
-    body: {
-      provider: "outlook",
-      refresh_token_cipher: encryptOutlookToken(
-        args.token.refresh_token,
-        adminSecret()
-      ),
-      access_token_cipher: encryptOutlookToken(
-        args.token.access_token,
-        adminSecret()
-      ),
-      access_token_expires_at: expiresAt,
-      account_email: profile?.mail ?? profile?.userPrincipalName ?? null,
-      scopes: args.token.scope?.split(/\s+/).filter(Boolean) ?? [],
-      connected_by: args.staff.id,
-      connected_by_name: args.staff.name,
-      connected_at: new Date().toISOString(),
-      sync_status: "pending",
-      last_error: null,
-      updated_at: new Date().toISOString(),
-    },
-    prefer: "resolution=merge-duplicates,return=minimal",
-  });
+  const sql = getSql();
+  const scopes = args.token.scope?.split(/\s+/).filter(Boolean) ?? [];
+  const now = new Date().toISOString();
+  const refreshCipher = encryptOutlookToken(args.token.refresh_token, adminSecret());
+  const accessCipher = encryptOutlookToken(args.token.access_token, adminSecret());
+  const accountEmail = profile?.mail ?? profile?.userPrincipalName ?? null;
+  await sql`
+    insert into calendar_connections (
+      provider, refresh_token_cipher, access_token_cipher, access_token_expires_at,
+      account_email, scopes, connected_by, connected_by_name, connected_at,
+      sync_status, last_error, updated_at
+    )
+    values (
+      'outlook', ${refreshCipher}, ${accessCipher}, ${expiresAt},
+      ${accountEmail}, ${scopes}, ${args.staff.id}, ${args.staff.name}, ${now},
+      'pending', ${null}, ${now}
+    )
+    on conflict (provider) do update set
+      refresh_token_cipher = excluded.refresh_token_cipher,
+      access_token_cipher = excluded.access_token_cipher,
+      access_token_expires_at = excluded.access_token_expires_at,
+      account_email = excluded.account_email,
+      scopes = excluded.scopes,
+      connected_by = excluded.connected_by,
+      connected_by_name = excluded.connected_by_name,
+      connected_at = excluded.connected_at,
+      sync_status = excluded.sync_status,
+      last_error = excluded.last_error,
+      updated_at = excluded.updated_at
+  `;
 }
 
 async function connection(): Promise<ConnectionRow | null> {
-  const rows = await rest<ConnectionRow[]>(
-    "calendar_connections?provider=eq.outlook&select=*&limit=1"
-  );
-  return rows?.[0] ?? null;
+  const sql = getSql();
+  const rows = await sql<ConnectionRow[]>`
+    select * from calendar_connections where provider = 'outlook' limit 1
+  `;
+  return rows[0] ?? null;
 }
 
 async function accessToken(row: ConnectionRow): Promise<string> {
@@ -165,19 +172,23 @@ async function accessToken(row: ConnectionRow): Promise<string> {
       scope: "Calendars.Read offline_access User.Read",
     })
   );
-  await rest("calendar_connections?provider=eq.outlook", {
-    method: "PATCH",
-    body: {
-      access_token_cipher: encryptOutlookToken(token.access_token, secret),
-      refresh_token_cipher: token.refresh_token
-        ? encryptOutlookToken(token.refresh_token, secret)
-        : row.refresh_token_cipher,
-      access_token_expires_at: new Date(
-        Date.now() + Math.max(60, token.expires_in - 60) * 1000
-      ).toISOString(),
-      updated_at: new Date().toISOString(),
-    },
-  });
+  const sql = getSql();
+  const nextAccessCipher = encryptOutlookToken(token.access_token, secret);
+  const nextRefreshCipher = token.refresh_token
+    ? encryptOutlookToken(token.refresh_token, secret)
+    : row.refresh_token_cipher;
+  const nextExpiresAt = new Date(
+    Date.now() + Math.max(60, token.expires_in - 60) * 1000
+  ).toISOString();
+  const now = new Date().toISOString();
+  await sql`
+    update calendar_connections
+    set access_token_cipher = ${nextAccessCipher},
+        refresh_token_cipher = ${nextRefreshCipher},
+        access_token_expires_at = ${nextExpiresAt},
+        updated_at = ${now}
+    where provider = 'outlook'
+  `;
   return token.access_token;
 }
 
@@ -238,53 +249,80 @@ export async function syncManagedOutlook(options: {
     now.getTime() + (options.daysAhead ?? 60) * 86400000
   ).toISOString();
 
+  const sql = getSql();
   try {
     const token = await accessToken(row);
     const raw = await graphEvents(token, from, to);
     const events = raw
       .map(normalizeGraphEvent)
       .filter((event): event is OutlookEvent => Boolean(event));
+    const syncedAt = new Date().toISOString();
     if (events.length > 0) {
-      await rest("outlook_events?on_conflict=external_id", {
-        method: "POST",
-        body: events.map((event) => ({
-          id: event.id,
-          external_id: event.externalId,
-          subject: event.subject,
-          body_preview: event.bodyPreview,
-          course: event.course,
-          starts_at: event.startsAt,
-          ends_at: event.endsAt,
-          location: event.location,
-          join_url: event.joinUrl,
-          web_url: event.webUrl,
-          is_cancelled: event.isCancelled,
-          source_updated_at: event.sourceUpdatedAt,
-          synced_at: new Date().toISOString(),
-        })),
-        prefer: "resolution=merge-duplicates,return=minimal",
-      });
+      const eventRows = events.map((event) => ({
+        id: event.id,
+        external_id: event.externalId,
+        subject: event.subject,
+        body_preview: event.bodyPreview,
+        course: event.course,
+        starts_at: event.startsAt,
+        ends_at: event.endsAt,
+        location: event.location,
+        join_url: event.joinUrl,
+        web_url: event.webUrl,
+        is_cancelled: event.isCancelled,
+        source_updated_at: event.sourceUpdatedAt,
+        synced_at: syncedAt,
+      }));
+      await sql`
+        insert into outlook_events ${sql(
+          eventRows,
+          "id",
+          "external_id",
+          "subject",
+          "body_preview",
+          "course",
+          "starts_at",
+          "ends_at",
+          "location",
+          "join_url",
+          "web_url",
+          "is_cancelled",
+          "source_updated_at",
+          "synced_at"
+        )}
+        on conflict (external_id) do update set
+          subject = excluded.subject,
+          body_preview = excluded.body_preview,
+          course = excluded.course,
+          starts_at = excluded.starts_at,
+          ends_at = excluded.ends_at,
+          location = excluded.location,
+          join_url = excluded.join_url,
+          web_url = excluded.web_url,
+          is_cancelled = excluded.is_cancelled,
+          source_updated_at = excluded.source_updated_at,
+          synced_at = excluded.synced_at
+      `;
     }
-    await rest("calendar_connections?provider=eq.outlook", {
-      method: "PATCH",
-      body: {
-        synced_at: new Date().toISOString(),
-        sync_status: "ok",
-        last_error: null,
-        updated_at: new Date().toISOString(),
-      },
-    });
+    await sql`
+      update calendar_connections
+      set synced_at = ${syncedAt},
+          sync_status = 'ok',
+          last_error = ${null},
+          updated_at = ${syncedAt}
+      where provider = 'outlook'
+    `;
     return { synced: events.length, skipped: raw.length - events.length };
   } catch (error) {
-    await rest("calendar_connections?provider=eq.outlook", {
-      method: "PATCH",
-      body: {
-        sync_status: "error",
-        last_error:
-          error instanceof Error ? error.message.slice(0, 300) : "Unknown error",
-        updated_at: new Date().toISOString(),
-      },
-    }).catch(() => undefined);
+    const errMsg = error instanceof Error ? error.message.slice(0, 300) : "Unknown error";
+    const nowIso = new Date().toISOString();
+    await sql`
+      update calendar_connections
+      set sync_status = 'error',
+          last_error = ${errMsg},
+          updated_at = ${nowIso}
+      where provider = 'outlook'
+    `.catch(() => undefined);
     throw error;
   }
 }

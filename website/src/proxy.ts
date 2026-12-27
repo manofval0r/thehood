@@ -1,4 +1,5 @@
 import { NextResponse, type NextRequest } from "next/server";
+import { getSql, isConfigured } from "@/lib/db";
 
 /**
  * Pages this site has switched off, for real.
@@ -19,24 +20,15 @@ let cache: { at: number; public: string[]; admin: string[] } | null = null;
 async function fetchDisabled(): Promise<{ public: string[]; admin: string[] }> {
   if (cache && Date.now() - cache.at < TTL) return cache;
 
-  const url = process.env.SUPABASE_URL;
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-  if (!url || !key) return { public: [], admin: [] };
+  if (!isConfigured()) return { public: [], admin: [] };
 
   const load = async (k: string): Promise<string[]> => {
     try {
-      const res = await fetch(
-        `${url}/rest/v1/app_config?key=eq.${encodeURIComponent(k)}&select=value`,
-        {
-          headers: {
-            apikey: key,
-            Authorization: `Bearer ${key}`,
-          },
-        }
-      );
-      if (!res.ok) return [];
-      const rows = (await res.json()) as { value: string }[];
-      const raw = rows?.[0]?.value;
+      const sql = getSql();
+      const rows = await sql<{ value: string }[]>`
+        select value from app_config where key = ${k} limit 1
+      `;
+      const raw = rows[0]?.value;
       if (!raw) return [];
       const parsed = JSON.parse(raw) as string[];
       return Array.isArray(parsed) ? parsed : [];

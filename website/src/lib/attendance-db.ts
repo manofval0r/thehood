@@ -1,10 +1,10 @@
 import "server-only";
 
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import { lagosClock, lagosDay } from "@/lib/session-dates";
 
 /** Whether the store is reachable at all. */
-export { isConfigured } from "@/lib/rest";
+export { isConfigured } from "@/lib/db";
 
 /**
  * The attendance store.
@@ -39,11 +39,15 @@ export interface Mark {
 
 /** Every student on the roll, for one course or for all of them. */
 export async function getRoster(course?: string): Promise<RosterStudent[]> {
-  const query = course
-    ? `roster?course=eq.${encodeURIComponent(course)}&select=matric,name,course&order=name`
-    : "roster?select=matric,name,course&order=course,name";
-  const rows = await rest<RosterStudent[]>(query);
-  return rows ?? [];
+  const sql = getSql();
+  if (course) {
+    return sql<RosterStudent[]>`
+      select matric, name, course from roster where course = ${course} order by name asc
+    `;
+  }
+  return sql<RosterStudent[]>`
+    select matric, name, course from roster order by course asc, name asc
+  `;
 }
 
 /** The marks for a course on a set of session dates, keyed by matric. */
@@ -54,16 +58,17 @@ export async function getMarks(
   const out = new Map<string, Mark>();
   if (sessionDates.length === 0) return out;
 
-  // PostgREST spells a set filter as in.(a,b,c), with no operator inside.
-  const dates = sessionDates.join(",");
-  const rows = await rest<Mark[]>(
-    `attendance?course=eq.${encodeURIComponent(course)}&session_date=in.(${dates})&select=*`
-  );
+  const sql = getSql();
+  const rows = await sql<Mark[]>`
+    select * from attendance
+    where course = ${course} and session_date = any(${sessionDates}::date[])
+  `;
 
-  for (const row of rows ?? []) {
+  for (const row of rows) {
     out.set(`${row.session_date}|${row.matric}`, {
       ...row,
-      fill: row.fill === null ? null : Number(row.fill),    });
+      fill: row.fill === null ? null : Number(row.fill),
+    });
   }
   return out;
 }
@@ -83,16 +88,17 @@ export async function setMark(args: {
   excused: boolean;
   markedBy: string;
 }): Promise<void> {
-  await rest("rpc/set_attendance", {
-    method: "POST",
-    body: ({
-      p_course: args.course,
-      p_session_date: args.sessionDate,
-      p_matric: args.matric,
-      p_fill: args.fill,
-      p_excused: args.excused,
-      p_marked_by: args.markedBy,
-    }),  });
+  const sql = getSql();
+  await sql`
+    select set_attendance(
+      ${args.course},
+      ${args.sessionDate}::date,
+      ${args.matric},
+      ${args.fill},
+      ${args.excused},
+      ${args.markedBy}
+    )
+  `;
 }
 
 /** Mark a whole column at once, for "everyone present" or "clear this class". */
@@ -105,16 +111,17 @@ export async function setMarksBulk(args: {
   markedBy: string;
 }): Promise<void> {
   if (args.matrics?.length === 0) return;
-  await rest("rpc/set_attendance_bulk", {
-    method: "POST",
-    body: ({
-      p_course: args.course,
-      p_session_date: args.sessionDate,
-      p_matric: args.matrics,
-      p_fill: args.fill,
-      p_excused: args.excused,
-      p_marked_by: args.markedBy,
-    }),  });
+  const sql = getSql();
+  await sql`
+    select set_attendance_bulk(
+      ${args.course},
+      ${args.sessionDate}::date,
+      ${args.matrics}::text[],
+      ${args.fill},
+      ${args.excused},
+      ${args.markedBy}
+    )
+  `;
 }
 
 /** Put students on the roll. Existing matrics keep their name. */
@@ -122,18 +129,17 @@ export async function addStudents(
   students: { matric: string; name: string; course: string }[]
 ): Promise<void> {
   if (students.length === 0) return;
-  await rest("roster", {
-    method: "POST",
-    prefer: "resolution=merge-duplicates,return=minimal",
-    body: students,
-  });
+  const sql = getSql();
+  await sql`
+    insert into roster ${sql(students, "matric", "name", "course")}
+    on conflict (course, matric) do nothing
+  `;
 }
 
 /** Take a student off the roll. Their marks stay, so the history survives. */
 export async function removeStudent(matric: string): Promise<void> {
-  await rest(`roster?matric=eq.${encodeURIComponent(matric)}`, {
-    method: "DELETE",
-  });
+  const sql = getSql();
+  await sql`delete from roster where matric = ${matric}`;
 }
 
 export interface Standing {
@@ -156,11 +162,10 @@ export interface Standing {
 export async function getStanding(
   course: string
 ): Promise<Record<string, Standing>> {
-  const rows = await rest<
-    { matric: string; fill: number | null; excused: boolean }[]
-  >(
-    `attendance?course=eq.${encodeURIComponent(course)}&select=matric,fill,excused`
-  );
+  const sql = getSql();
+  const rows = await sql<{ matric: string; fill: number | null; excused: boolean }[]>`
+    select matric, fill, excused from attendance where course = ${course}
+  `;
 
   const sums = new Map<string, number>();
   const out: Record<string, Standing> = {};
@@ -194,11 +199,10 @@ export async function getStanding(
 export async function getCourseSummary(
   course: string
 ): Promise<{ students: number; sessions: number; lastMarkedAt: string | null }> {
-  const rows = await rest<
-    { session_date: string; marked_at: string | null }[]
-  >(
-    `attendance?course=eq.${encodeURIComponent(course)}&select=session_date,marked_at`
-  );
+  const sql = getSql();
+  const rows = await sql<{ session_date: string; marked_at: string | null }[]>`
+    select session_date, marked_at from attendance where course = ${course}
+  `;
 
   const dates = new Set<string>();
   let last: string | null = null;
@@ -221,9 +225,10 @@ export async function getCourseSummary(
 export async function getAllSummaries(): Promise<
   Record<string, { sessions: number; lastMarkedAt: string | null }>
 > {
-  const rows = await rest<{ course: string; session_date: string; marked_at: string | null }[]>(
-    "attendance?select=course,session_date,marked_at"
-  );
+  const sql = getSql();
+  const rows = await sql<{ course: string; session_date: string; marked_at: string | null }[]>`
+    select course, session_date, marked_at from attendance
+  `;
 
   const dates = new Map<string, Set<string>>();
   const last = new Map<string, string>();
@@ -262,7 +267,8 @@ export async function getHistory(
     changed_by: string | null;
   }[]
 > {
-  const rows = await rest<
+  const sql = getSql();
+  return sql<
     {
       matric: string;
       old_fill: number | null;
@@ -272,10 +278,13 @@ export async function getHistory(
       changed_at: string;
       changed_by: string | null;
     }[]
-  >(
-    `attendance_log?course=eq.${encodeURIComponent(course)}&session_date=eq.${sessionDate}&select=*&order=changed_at.desc&limit=50`
-  );
-  return rows ?? [];
+  >`
+    select matric, old_fill, new_fill, old_excused, new_excused, changed_at, changed_by
+    from attendance_log
+    where course = ${course} and session_date = ${sessionDate}::date
+    order by changed_at desc
+    limit 50
+  `;
 }
 
 export interface UnmarkedClass {
@@ -307,11 +316,13 @@ export async function unmarkedClassesByCourse(
   const out: Record<string, UnmarkedClass[]> = {};
   if (slots.length === 0) return out;
 
-  const marked = await rest<{ course: string; session_date: string }[]>(
-    `attendance?session_date=gte.${from.toISOString().slice(0, 10)}&select=course,session_date`
-  );
+  const sql = getSql();
+  const sinceDate = from.toISOString().slice(0, 10);
+  const marked = await sql<{ course: string; session_date: string }[]>`
+    select course, session_date from attendance where session_date >= ${sinceDate}::date
+  `;
   const done = new Set(
-    (marked ?? []).map((m) => `${m.course}|${m.session_date}`)
+    marked.map((m) => `${m.course}|${m.session_date}`)
   );
 
   for (const slot of slots) {
@@ -352,13 +363,15 @@ export async function registerFor(
 ): Promise<
   { matric: string; name: string; date: string; fill: number | null; excused: boolean }[]
 > {
+  const sql = getSql();
   const [roster, marks] = await Promise.all([
     getRoster(course),
-    rest<
-      { matric: string; session_date: string; fill: number | null; excused: boolean }[]
-    >(
-      `attendance?course=eq.${encodeURIComponent(course)}&select=matric,session_date,fill,excused&order=session_date`
-    ),
+    sql<{ matric: string; session_date: string; fill: number | null; excused: boolean }[]>`
+      select matric, session_date, fill, excused
+      from attendance
+      where course = ${course}
+      order by session_date asc
+    `,
   ]);
 
   const names = new Map(roster.map((r) => [r.matric, r.name]));

@@ -14,6 +14,8 @@
  */
 const fs = require("fs");
 const path = require("path");
+const _pg = require("postgres");
+const postgres = _pg.default || _pg;
 
 const ROOT = path.join(__dirname, "..");
 
@@ -22,7 +24,16 @@ function env(name) {
   if (fs.existsSync(file)) {
     for (const line of fs.readFileSync(file, "utf8").split(/\r?\n/)) {
       const m = line.match(/^([A-Z0-9_]+)=(.*)$/);
-      if (m && !process.env[m[1]]) process.env[m[1]] = m[2];
+      if (m && !process.env[m[1]]) {
+        let val = m[2].trim();
+        if (
+          (val.startsWith('"') && val.endsWith('"')) ||
+          (val.startsWith("'") && val.endsWith("'"))
+        ) {
+          val = val.slice(1, -1);
+        }
+        process.env[m[1]] = val;
+      }
     }
   }
   const value = process.env[name];
@@ -33,16 +44,8 @@ function env(name) {
   return value;
 }
 
-const URL_BASE = env("SUPABASE_URL");
-const KEY = env("SUPABASE_SERVICE_ROLE_KEY");
+const DATABASE_URL = env("DATABASE_URL");
 
-/**
- * The cohort.
- *
- * Surname and first name, as the attendance sheet has them. The name a
- * student is known by is the first name and then the surname, which is how
- * the sheet is ordered and how the department refers to them.
- */
 const COHORT = [
   ["Demkiir", "Msugh", "2423131001"],
   ["Ibeleme", "Ifechukwu", "2423131002"],
@@ -94,46 +97,30 @@ async function main() {
     `seeding ${COHORT.length} students onto ${courses.length} courses (${rows.length} rows)`
   );
 
-  // Clear the old roll first: the sample students that were there are not
-  // real and must not survive into a live attendance record.
-  const wipe = await fetch(`${URL_BASE}/rest/v1/roster?matric=neq.keep`, {
-    method: "DELETE",
-    headers: {
-      apikey: KEY,
-      Authorization: `Bearer ${KEY}`,
-    },
-  });
-  if (!wipe.ok) {
-    console.error("FAIL: the old roll could not be cleared: " + (await wipe.text()));
-    process.exit(1);
-  }
-
-  const res = await fetch(`${URL_BASE}/rest/v1/roster?on_conflict=course,matric`, {
-    method: "POST",
-    headers: {
-      apikey: KEY,
-      Authorization: `Bearer ${KEY}`,
-      "Content-Type": "application/json",
-      Prefer: "resolution=merge-duplicates,return=minimal",
-    },
-    body: JSON.stringify(rows),
+  const isLocal = /localhost|127\.0\.0\.1/.test(DATABASE_URL);
+  const sql = postgres(DATABASE_URL, {
+    prepare: false,
+    max: 1,
+    ssl: isLocal ? false : "require",
   });
 
-  if (!res.ok) {
-    console.error("FAIL: the roll was refused: " + (await res.text()));
-    process.exit(1);
-  }
+  try {
+    await sql`delete from roster where matric <> 'keep'`;
+    await sql`
+      insert into roster ${sql(rows, "course", "matric", "name")}
+      on conflict (course, matric) do nothing
+    `;
 
-  const check = await fetch(`${URL_BASE}/rest/v1/roster?select=matric,name,course`, {
-    headers: { apikey: KEY, Authorization: `Bearer ${KEY}` },
-  });
-  const all = await check.json();
-  const people = new Set(all.map((r) => r.matric));
-  console.log(
-    `ok: ${all.length} rows, ${people.size} students, across ${courses.length} courses`
-  );
-  for (const row of all.slice(0, 3)) {
-    console.log(`  ${row.matric}  ${row.name}  (${row.course})`);
+    const all = await sql`select matric, name, course from roster`;
+    const people = new Set(all.map((r) => r.matric));
+    console.log(
+      `ok: ${all.length} rows, ${people.size} students, across ${courses.length} courses`
+    );
+    for (const row of all.slice(0, 3)) {
+      console.log(`  ${row.matric}  ${row.name}  (${row.course})`);
+    }
+  } finally {
+    await sql.end();
   }
 }
 

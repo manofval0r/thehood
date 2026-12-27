@@ -1,6 +1,6 @@
 import "server-only";
 
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import { classesInWindow } from "@/lib/notifications";
 import { formatRange } from "@/lib/schedule";
 import { describe, lagosDay, todayIso } from "@/lib/session-dates";
@@ -62,19 +62,18 @@ export interface AnnouncementWithCounts extends Announcement {
 export async function listAnnouncements(
   limit = 30
 ): Promise<AnnouncementWithCounts[]> {
-  const rows = await rest<Announcement[]>(
-    `announcements?select=*&order=created_at.desc&limit=${limit}`
-  );
-
-  const list = rows ?? [];
+  const sql = getSql();
+  const list = await sql<Announcement[]>`
+    select * from announcements order by created_at desc limit ${limit}
+  `;
   if (list.length === 0) return [];
 
-  const acks = await rest<{ announcement_id: string }[]>(
-    "announcement_acks?select=announcement_id"
-  );
+  const acks = await sql<{ announcement_id: string }[]>`
+    select announcement_id from announcement_acks
+  `;
 
   const counts = new Map<string, number>();
-  for (const a of acks ?? []) {
+  for (const a of acks) {
     counts.set(a.announcement_id, (counts.get(a.announcement_id) ?? 0) + 1);
   }
 
@@ -85,10 +84,11 @@ export async function listAnnouncements(
 export async function getAnnouncement(
   id: string
 ): Promise<Announcement | undefined> {
-  const rows = await rest<Announcement[]>(
-    `announcements?id=eq.${encodeURIComponent(id)}&select=*&limit=1`
-  );
-  return rows?.[0];
+  const sql = getSql();
+  const rows = await sql<Announcement[]>`
+    select * from announcements where id = ${id} limit 1
+  `;
+  return rows[0];
 }
 
 /**
@@ -100,12 +100,13 @@ export async function getAnnouncement(
 export async function listDueAnnouncements(
   now: Date = new Date()
 ): Promise<Announcement[]> {
-  const rows = await rest<Announcement[]>(
-    `announcements?status=eq.scheduled&scheduled_for=lte.${encodeURIComponent(
-      now.toISOString()
-    )}&select=*&order=scheduled_for&limit=20`
-  );
-  return rows ?? [];
+  const sql = getSql();
+  return sql<Announcement[]>`
+    select * from announcements
+    where status = 'scheduled' and scheduled_for <= ${now.toISOString()}
+    order by scheduled_for asc
+    limit 20
+  `;
 }
 
 /* --------------------------------------------------------------- writing */
@@ -124,25 +125,20 @@ export async function createAnnouncement(args: {
   scheduledFor: string | null;
   by: { id: string; name: string };
 }): Promise<Announcement> {
-  const rows = await rest<Announcement[]>("announcements", {
-    method: "POST",
-    body: {
-      id: args.id,
-      title: args.title,
-      body: args.body,
-      kind: args.kind,
-      course: args.course,
-      href: args.href,
-      urgent: args.urgent,
-      needs_ack: args.needsAck,
-      status: args.status,
-      scheduled_for: args.scheduledFor,
-      created_by: args.by.id,
-      created_by_name: args.by.name,
-      sent_at: args.status === "sent" ? new Date().toISOString() : null,
-    },
-    prefer: "return=representation",
-  });
+  const sql = getSql();
+  const sentAt = args.status === "sent" ? new Date().toISOString() : null;
+  const rows = await sql<Announcement[]>`
+    insert into announcements (
+      id, title, body, kind, course, href, urgent, needs_ack,
+      status, scheduled_for, created_by, created_by_name, sent_at
+    )
+    values (
+      ${args.id}, ${args.title}, ${args.body}, ${args.kind}, ${args.course}, ${args.href},
+      ${args.urgent}, ${args.needsAck}, ${args.status}, ${args.scheduledFor},
+      ${args.by.id}, ${args.by.name}, ${sentAt}
+    )
+    returning *
+  `;
 
   return rows[0];
 }
@@ -152,25 +148,26 @@ export async function recordDelivery(
   id: string,
   counts: { sent: number; skipped: number; gone: number; failed?: number }
 ): Promise<void> {
-  await rest(`announcements?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: {
-      status: "sent",
-      sent_at: new Date().toISOString(),
-      sent_count: counts.sent,
-      skipped_count: counts.skipped,
-      gone_count: counts.gone,
-      failed_count: counts.failed ?? 0,
-    },
-  });
+  const sql = getSql();
+  const sentAt = new Date().toISOString();
+  await sql`
+    update announcements
+    set status = 'sent',
+        sent_at = ${sentAt},
+        sent_count = ${counts.sent},
+        skipped_count = ${counts.skipped},
+        gone_count = ${counts.gone},
+        failed_count = ${counts.failed ?? 0}
+    where id = ${id}
+  `;
 }
 
 /** A scheduled announcement that will not be sent. */
 export async function cancelAnnouncement(id: string): Promise<void> {
-  await rest(`announcements?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: { status: "cancelled" },
-  });
+  const sql = getSql();
+  await sql`
+    update announcements set status = 'cancelled' where id = ${id}
+  `;
 }
 
 /* ------------------------------------------------------ the acknowledgements */
@@ -180,21 +177,21 @@ export async function acknowledge(
   announcementId: string,
   deviceId: string
 ): Promise<void> {
-  await rest("announcement_acks", {
-    method: "POST",
-    body: { announcement_id: announcementId, device_id: deviceId },
-    prefer: "resolution=ignore-duplicates,return=minimal",
-  });
+  const sql = getSql();
+  await sql`
+    insert into announcement_acks (announcement_id, device_id)
+    values (${announcementId}, ${deviceId})
+    on conflict (announcement_id, device_id) do nothing
+  `;
 }
 
 /** Which announcements this device has already said it has seen. */
 export async function listAcks(deviceId: string): Promise<string[]> {
-  const rows = await rest<{ announcement_id: string }[]>(
-    `announcement_acks?device_id=eq.${encodeURIComponent(
-      deviceId
-    )}&select=announcement_id`
-  );
-  return (rows ?? []).map((r) => r.announcement_id);
+  const sql = getSql();
+  const rows = await sql<{ announcement_id: string }[]>`
+    select announcement_id from announcement_acks where device_id = ${deviceId}
+  `;
+  return rows.map((r) => r.announcement_id);
 }
 
 /**
@@ -226,8 +223,9 @@ export async function listPendingAnnouncements(
   }[]
 > {
   const since = new Date(Date.now() - days * 86400000).toISOString();
+  const sql = getSql();
 
-  const rows = await rest<
+  const rows = await sql<
     {
       id: string;
       title: string;
@@ -238,14 +236,18 @@ export async function listPendingAnnouncements(
       needs_ack: boolean;
       created_at: string;
     }[]
-  >(
-    `announcements?status=eq.sent&needs_ack=eq.true&created_at=gte.${since}&select=id,title,body,kind,course,href,needs_ack,created_at&order=created_at.desc&limit=20`
-  );
+  >`
+    select id, title, body, kind, course, href, needs_ack, created_at
+    from announcements
+    where status = 'sent' and needs_ack = true and created_at >= ${since}
+    order by created_at desc
+    limit 20
+  `;
 
   const acked = await listAcks(deviceId);
   const seen = new Set(acked);
 
-  return (rows ?? []).filter((a) => !seen.has(a.id));
+  return rows.filter((a) => !seen.has(a.id));
 }
 
 /* ------------------------------------------------------ the class context */

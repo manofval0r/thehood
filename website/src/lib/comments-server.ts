@@ -1,6 +1,6 @@
 import "server-only";
 
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import { currentStaff } from "@/lib/admin-session";
 import { currentStudent } from "@/lib/student-session";
 
@@ -59,17 +59,21 @@ export async function getFileComments(
   fileId: string,
   fileKind: string
 ): Promise<FileComment[]> {
-  const rows = await rest<FileComment[]>(
-    `file_comments?file_id=eq.${encodeURIComponent(fileId)}&file_kind=eq.${encodeURIComponent(fileKind)}&select=*&order=created_at.asc`
-  );
-  return rows ?? [];
+  const sql = getSql();
+  return sql<FileComment[]>`
+    select * from file_comments
+    where file_id = ${fileId} and file_kind = ${fileKind}
+    order by created_at asc
+  `;
 }
 
 export async function getCommentReplies(commentId: string): Promise<FileCommentReply[]> {
-  const rows = await rest<FileCommentReply[]>(
-    `file_comment_replies?comment_id=eq.${encodeURIComponent(commentId)}&select=*&order=created_at.asc`
-  );
-  return rows ?? [];
+  const sql = getSql();
+  return sql<FileCommentReply[]>`
+    select * from file_comment_replies
+    where comment_id = ${commentId}
+    order by created_at asc
+  `;
 }
 
 export interface CreateCommentArgs {
@@ -86,23 +90,14 @@ export async function createComment(args: CreateCommentArgs) {
     throw new Error("You must be signed in to comment.");
   }
 
-  const row = {
-    file_id: args.fileId,
-    file_kind: args.fileKind,
-    target_type: args.targetType,
-    target_selector: args.targetSelector,
-    body: args.body,
-    author_id: author.id,
-    author_name: author.name,
-  };
+  const sql = getSql();
+  const created = await sql<FileComment[]>`
+    insert into file_comments (file_id, file_kind, target_type, target_selector, body, author_id, author_name)
+    values (${args.fileId}, ${args.fileKind}, ${args.targetType}, ${sql.json(args.targetSelector as never)}, ${args.body}, ${author.id}, ${author.name})
+    returning *
+  `;
 
-  const created = await rest<FileComment[]>("file_comments", {
-    method: "POST",
-    body: row,
-    prefer: "return=representation",
-  });
-
-  return created[0] as FileComment;
+  return created[0];
 }
 
 export interface CreateReplyArgs {
@@ -121,20 +116,14 @@ export async function createReply(args: CreateReplyArgs) {
     throw new Error("You must be signed in to reply.");
   }
 
-  const row = {
-    comment_id: args.commentId,
-    author_id: author.id,
-    author_name: author.name,
-    body: args.body,
-  };
+  const sql = getSql();
+  const created = await sql<FileCommentReply[]>`
+    insert into file_comment_replies (comment_id, author_id, author_name, body)
+    values (${args.commentId}, ${author.id}, ${author.name}, ${args.body})
+    returning *
+  `;
 
-  const created = await rest<FileCommentReply[]>("file_comment_replies", {
-    method: "POST",
-    body: row,
-    prefer: "return=representation",
-  });
-
-  return created[0] as FileCommentReply;
+  return created[0];
 }
 
 export interface UpdateCommentArgs {
@@ -148,13 +137,13 @@ export async function updateComment(args: UpdateCommentArgs) {
     throw new Error("You must be signed in to edit a comment.");
   }
 
-  await rest(
-    `file_comments?id=eq.${encodeURIComponent(args.commentId)}&author_id=eq.${encodeURIComponent(author.id)}`,
-    {
-      method: "PATCH",
-      body: { body: args.body, updated_at: new Date().toISOString() },
-    }
-  );
+  const sql = getSql();
+  const now = new Date().toISOString();
+  await sql`
+    update file_comments
+    set body = ${args.body}, updated_at = ${now}
+    where id = ${args.commentId} and author_id = ${author.id}
+  `;
 }
 
 export async function deleteComment(commentId: string) {
@@ -163,12 +152,11 @@ export async function deleteComment(commentId: string) {
     throw new Error("You must be signed in to delete a comment.");
   }
 
-  await rest(
-    `file_comments?id=eq.${encodeURIComponent(commentId)}&author_id=eq.${encodeURIComponent(author.id)}`,
-    {
-      method: "DELETE",
-    }
-  );
+  const sql = getSql();
+  await sql`
+    delete from file_comments
+    where id = ${commentId} and author_id = ${author.id}
+  `;
 }
 
 export interface ResolveCommentArgs {
@@ -182,14 +170,11 @@ export async function resolveComment(args: ResolveCommentArgs) {
     throw new Error("You must be signed in to change a comment's state.");
   }
 
-  await rest(
-    `file_comments?id=eq.${encodeURIComponent(args.commentId)}&author_id=eq.${encodeURIComponent(author.id)}`,
-    {
-      method: "PATCH",
-      body: {
-        resolved: args.resolved,
-        resolved_at: args.resolved ? new Date().toISOString() : null,
-      },
-    }
-  );
+  const sql = getSql();
+  const resolvedAt = args.resolved ? new Date().toISOString() : null;
+  await sql`
+    update file_comments
+    set resolved = ${args.resolved}, resolved_at = ${resolvedAt}
+    where id = ${args.commentId} and author_id = ${author.id}
+  `;
 }

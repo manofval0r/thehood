@@ -1,7 +1,7 @@
 import "server-only";
 
 import webpush from "web-push";
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import { getAllFiles, type CourseFile } from "@/lib/files";
 import { kindIsEnabled } from "@/lib/notification-settings";
 import { ACADEMIC_CALENDAR_EVENTS } from "@/lib/calendar";
@@ -88,7 +88,8 @@ const DEFAULT_PREFS: Omit<Prefs, "deviceId"> = {
 };
 
 export async function getPrefs(deviceId: string): Promise<Prefs> {
-  const rows = await rest<
+  const sql = getSql();
+  const rows = await sql<
     {
       device_id: string;
       kinds: string[];
@@ -98,9 +99,9 @@ export async function getPrefs(deviceId: string): Promise<Prefs> {
       tz: string;
       digest_mode: boolean;
     }[]
-  >(`notification_prefs?device_id=eq.${encodeURIComponent(deviceId)}&select=*&limit=1`);
+  >`select * from notification_prefs where device_id = ${deviceId} limit 1`;
 
-  const row = rows?.[0];
+  const row = rows[0];
   if (!row) return { deviceId, ...DEFAULT_PREFS };
 
   return {
@@ -118,31 +119,44 @@ export async function setPrefs(
   deviceId: string,
   prefs: Partial<Omit<Prefs, "deviceId">>
 ): Promise<Prefs> {
-  const body = {
-    device_id: deviceId,
-    kinds: prefs.kinds ?? DEFAULT_PREFS.kinds,
-    courses: prefs.courses ?? DEFAULT_PREFS.courses,
-    quiet_from: prefs.quietFrom ?? DEFAULT_PREFS.quietFrom,
-    quiet_to: prefs.quietTo ?? DEFAULT_PREFS.quietTo,
-    tz: prefs.tz ?? DEFAULT_PREFS.tz,
-    digest_mode: prefs.digestMode ?? DEFAULT_PREFS.digestMode,
-    updated_at: new Date().toISOString(),
+  const sql = getSql();
+  const kinds = prefs.kinds ?? DEFAULT_PREFS.kinds;
+  const courses = prefs.courses ?? DEFAULT_PREFS.courses;
+  const quietFrom = prefs.quietFrom ?? DEFAULT_PREFS.quietFrom;
+  const quietTo = prefs.quietTo ?? DEFAULT_PREFS.quietTo;
+  const tz = prefs.tz ?? DEFAULT_PREFS.tz;
+  const digestMode = prefs.digestMode ?? DEFAULT_PREFS.digestMode;
+  const updatedAt = new Date().toISOString();
+
+  await sql`
+    insert into notification_prefs (device_id, kinds, courses, quiet_from, quiet_to, tz, digest_mode, updated_at)
+    values (${deviceId}, ${kinds}, ${courses}, ${quietFrom}, ${quietTo}, ${tz}, ${digestMode}, ${updatedAt})
+    on conflict (device_id) do update set
+      kinds = excluded.kinds,
+      courses = excluded.courses,
+      quiet_from = excluded.quiet_from,
+      quiet_to = excluded.quiet_to,
+      tz = excluded.tz,
+      digest_mode = excluded.digest_mode,
+      updated_at = excluded.updated_at
+  `;
+
+  return {
+    deviceId,
+    kinds,
+    courses,
+    quietFrom,
+    quietTo,
+    tz,
+    digestMode,
   };
-
-  await rest("notification_prefs?on_conflict=device_id", {
-    method: "POST",
-    body,
-    prefer: "resolution=merge-duplicates,return=minimal",
-  });
-
-  return { deviceId, ...prefs, ...body } as unknown as Prefs;
 }
 
 /* --------------------------------------------------------- subscriptions */
 
 export async function listSubscriptions(): Promise<Subscription[]> {
-  const rows = await rest<Subscription[]>("push_subscriptions?select=*");
-  return rows ?? [];
+  const sql = getSql();
+  return sql<Subscription[]>`select * from push_subscriptions`;
 }
 
 export async function addSubscription(args: {
@@ -152,55 +166,48 @@ export async function addSubscription(args: {
   auth: string;
   userAgent?: string;
 }): Promise<void> {
-  await rest("push_subscriptions?on_conflict=endpoint", {
-    method: "POST",
-    body: {
-      device_id: args.deviceId,
-      endpoint: args.endpoint,
-      p256dh: args.p256dh,
-      auth: args.auth,
-      user_agent: args.userAgent ?? null,
-      last_seen_at: new Date().toISOString(),
-    },
-    prefer: "resolution=merge-duplicates,return=minimal",
-  });
+  const sql = getSql();
+  const now = new Date().toISOString();
+  await sql`
+    insert into push_subscriptions (device_id, endpoint, p256dh, auth, user_agent, last_seen_at)
+    values (${args.deviceId}, ${args.endpoint}, ${args.p256dh}, ${args.auth}, ${args.userAgent ?? null}, ${now})
+    on conflict (endpoint) do update set
+      device_id = excluded.device_id,
+      p256dh = excluded.p256dh,
+      auth = excluded.auth,
+      user_agent = excluded.user_agent,
+      last_seen_at = excluded.last_seen_at
+  `;
 }
 
 export async function removeSubscription(endpoint: string): Promise<void> {
-  await rest(
-    `push_subscriptions?endpoint=eq.${encodeURIComponent(endpoint)}`,
-    { method: "DELETE" }
-  );
+  const sql = getSql();
+  await sql`delete from push_subscriptions where endpoint = ${endpoint}`;
 }
 
 export async function touchSubscription(endpoint: string): Promise<void> {
-  await rest(
-    `push_subscriptions?endpoint=eq.${encodeURIComponent(endpoint)}`,
-    { method: "PATCH", body: { last_seen_at: new Date().toISOString() } }
-  );
+  const sql = getSql();
+  const now = new Date().toISOString();
+  await sql`update push_subscriptions set last_seen_at = ${now} where endpoint = ${endpoint}`;
 }
 
 /* ------------------------------------------------------------- sent log */
 
 export async function hasBeenSent(dedupeKey: string): Promise<boolean> {
-  const rows = await rest<{ id: number }[]>(
-    `notifications_sent?dedupe_key=eq.${encodeURIComponent(dedupeKey)}&select=id&limit=1`
-  );
-  return (rows?.length ?? 0) > 0;
+  const sql = getSql();
+  const rows = await sql<{ id: number }[]>`
+    select id from notifications_sent where dedupe_key = ${dedupeKey} limit 1
+  `;
+  return rows.length > 0;
 }
 
 export async function markSent(update: Update): Promise<void> {
-  await rest("notifications_sent", {
-    method: "POST",
-    body: {
-      dedupe_key: update.id,
-      kind: update.kind,
-      title: update.title,
-      body: update.body,
-      course: update.course ?? null,
-    },
-    prefer: "resolution=ignore-duplicates,return=minimal",
-  });
+  const sql = getSql();
+  await sql`
+    insert into notifications_sent (dedupe_key, kind, title, body, course)
+    values (${update.id}, ${update.kind}, ${update.title}, ${update.body}, ${update.course ?? null})
+    on conflict (dedupe_key) do nothing
+  `;
 }
 
 /* ---------------------------------------------------------- quiet hours */
@@ -330,12 +337,11 @@ export async function sendToDevice(
 ): Promise<"sent" | "not-found" | "failed"> {
   if (!pushIsConfigured()) return "failed";
 
-  const rows = await rest<Subscription[]>(
-    `push_subscriptions?device_id=eq.${encodeURIComponent(
-      deviceId
-    )}&select=*`
-  );
-  const subscription = rows?.[0];
+  const sql = getSql();
+  const rows = await sql<Subscription[]>`
+    select * from push_subscriptions where device_id = ${deviceId} limit 1
+  `;
+  const subscription = rows[0];
   if (!subscription) return "not-found";
 
   const result = await sendOne(subscription, update);
@@ -475,7 +481,8 @@ export async function changesSince(
   }
 
   // Attendance that was recorded.
-  const marks = await rest<
+  const sql = getSql();
+  const marks = await sql<
     {
       course: string;
       session_date: string;
@@ -483,7 +490,13 @@ export async function changesSince(
       marked_at: string;
       marked_by: string | null;
     }[]
-  >(`attendance?marked_at=gte.${stamp}&select=*&order=marked_at.desc&limit=100`);
+  >`
+    select course, session_date, matric, marked_at, marked_by
+    from attendance
+    where marked_at >= ${stamp}
+    order by marked_at desc
+    limit 100
+  `;
 
   for (const m of marks) {
     if (options.course && m.course !== options.course) continue;
@@ -499,7 +512,7 @@ export async function changesSince(
   }
 
   // Corrections.
-  const changes = await rest<
+  const changes = await sql<
     {
       course: string;
       session_date: string;
@@ -511,7 +524,14 @@ export async function changesSince(
       old_excused: boolean;
       new_excused: boolean;
     }[]
-  >(`attendance_log?changed_at=gte.${stamp}&select=*&order=changed_at.desc&limit=100`);
+  >`
+    select course, session_date, matric, changed_at, changed_by,
+           old_fill, new_fill, old_excused, new_excused
+    from attendance_log
+    where changed_at >= ${stamp}
+    order by changed_at desc
+    limit 100
+  `;
 
   for (const c of changes) {
     if (options.course && c.course !== options.course) continue;
@@ -531,7 +551,7 @@ export async function changesSince(
   // A push is for the student who has the site closed. The one with the
   // site open should see the same thing in the bell, or the message only
   // reaches the people who happened not to be looking.
-  const announcements = await rest<
+  const announcements = await sql<
     {
       id: string;
       title: string;
@@ -542,9 +562,13 @@ export async function changesSince(
       needs_ack: boolean;
       created_at: string;
     }[]
-  >(
-    `announcements?status=eq.sent&created_at=gte.${stamp}&select=id,title,body,kind,course,href,needs_ack,created_at&order=created_at.desc&limit=20`
-  );
+  >`
+    select id, title, body, kind, course, href, needs_ack, created_at
+    from announcements
+    where status = 'sent' and created_at >= ${stamp}
+    order by created_at desc
+    limit 20
+  `;
 
   for (const a of announcements ?? []) {
     if (options.course && a.course && a.course !== options.course) continue;

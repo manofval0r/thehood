@@ -10,7 +10,7 @@ import {
   type Update,
 } from "@/lib/notifications";
 import type { NotificationKind } from "@/lib/notification-kinds";
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import { getAllBreaks } from "@/lib/break-store";
 import { planClassNotifications } from "@/lib/class-reminders";
 import type { ClassOccurrenceOverride } from "@/lib/bulletin-types";
@@ -104,9 +104,10 @@ export async function announceClasses(): Promise<{ sent: number }> {
     new Date(now - 6 * 3600000),
     new Date(now + 8 * 60 * 60 * 1000)
   );
+  const sql = getSql();
   const [settings, rows] = await Promise.all([
     getAllBreaks(),
-    rest<
+    sql<
       {
         id: string;
         occurrence_key: string;
@@ -123,7 +124,7 @@ export async function announceClasses(): Promise<{ sent: number }> {
         updated_at: string;
         restored_at: string | null;
       }[]
-    >("class_occurrence_overrides?status=eq.active&select=*").catch(() => []),
+    >`select * from class_occurrence_overrides where status = 'active'`.catch(() => []),
   ]);
   const overrides: ClassOccurrenceOverride[] = rows.map((row) => ({
     id: row.id,
@@ -325,9 +326,14 @@ export async function recordHealth(
   ok: boolean,
   detail?: string
 ): Promise<void> {
-  await rest("system_health?on_conflict=key", {
-    method: "POST",
-    body: { key, ok, detail: detail ?? null, checked_at: new Date().toISOString() },
-    prefer: "resolution=merge-duplicates,return=minimal",
-  });
+  const sql = getSql();
+  const checkedAt = new Date().toISOString();
+  await sql`
+    insert into system_health (key, ok, detail, checked_at)
+    values (${key}, ${ok}, ${detail ?? null}, ${checkedAt})
+    on conflict (key) do update
+      set ok = excluded.ok,
+          detail = excluded.detail,
+          checked_at = excluded.checked_at
+  `;
 }

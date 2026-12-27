@@ -1,7 +1,7 @@
 import "server-only";
 
 import { cacheLife, cacheTag, updateTag } from "next/cache";
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import { KINDS, type NotificationKind } from "@/lib/notification-kinds";
 
 /**
@@ -31,10 +31,11 @@ export async function getDisabledKinds(): Promise<NotificationKind[]> {
   cacheTag("notification-settings");
 
   try {
-    const rows = await rest<{ value: string }[]>(
-      `app_config?key=eq.${encodeURIComponent(KEY)}&select=value`
-    );
-    const raw = rows?.[0]?.value;
+    const sql = getSql();
+    const rows = await sql<{ value: string }[]>`
+      select value from app_config where key = ${KEY} limit 1
+    `;
+    const raw = rows[0]?.value;
     if (!raw) return [];
     const parsed = JSON.parse(raw) as string[];
     return parsed.filter((k): k is NotificationKind =>
@@ -65,14 +66,13 @@ export async function setKindEnabled(
   if (enabled) disabled.delete(kind);
   else disabled.add(kind);
 
-  await rest("app_config?on_conflict=key", {
-    method: "POST",
-    body: {
-      key: KEY,
-      value: JSON.stringify([...disabled]),
-    },
-    prefer: "resolution=merge-duplicates,return=minimal",
-  });
+  const sql = getSql();
+  const val = JSON.stringify([...disabled]);
+  await sql`
+    insert into app_config (key, value)
+    values (${KEY}, ${val})
+    on conflict (key) do update set value = excluded.value
+  `;
 
   updateTag("notification-settings");
 }

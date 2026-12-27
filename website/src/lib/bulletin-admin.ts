@@ -1,6 +1,6 @@
 import "server-only";
 
-import { rest } from "@/lib/rest";
+import { getSql } from "@/lib/db";
 import type {
   BulletinKind,
   BulletinSource,
@@ -150,27 +150,26 @@ function override(row: OverrideAdminRow): ClassOccurrenceOverride {
   };
 }
 
-async function safeRows<T>(query: string): Promise<T[]> {
+async function safeQuery<T extends object>(fn: () => Promise<T[]>): Promise<T[]> {
   try {
-    return (await rest<T[]>(query)) ?? [];
+    return await fn();
   } catch {
     return [];
   }
 }
 
 export async function getBulletinAdminData() {
+  const sql = getSql();
   const now = new Date().toISOString();
   const [items, events, overrides, connection] = await Promise.all([
-    safeRows<BulletinAdminRow>(
-      "bulletin_items?select=*&order=updated_at.desc&limit=100"
+    safeQuery<BulletinAdminRow>(() =>
+      sql`select * from bulletin_items order by updated_at desc limit 100`
     ),
-    safeRows<OutlookAdminRow>(
-      `outlook_events?ends_at=gte.${encodeURIComponent(
-        now
-      )}&select=*&order=starts_at&limit=60`
+    safeQuery<OutlookAdminRow>(() =>
+      sql`select * from outlook_events where ends_at >= ${now} order by starts_at asc limit 60`
     ),
-    safeRows<OverrideAdminRow>(
-      "class_occurrence_overrides?select=*&order=updated_at.desc&limit=60"
+    safeQuery<OverrideAdminRow>(() =>
+      sql`select * from class_occurrence_overrides order by updated_at desc limit 60`
     ),
     getOutlookConnectionHealth(),
   ]);
@@ -190,8 +189,9 @@ export async function getBulletinAdminData() {
 }
 
 export async function getBulletinAdminItem(id: string) {
-  const rows = await safeRows<BulletinAdminRow>(
-    `bulletin_items?id=eq.${encodeURIComponent(id)}&select=*&limit=1`
+  const sql = getSql();
+  const rows = await safeQuery<BulletinAdminRow>(() =>
+    sql`select * from bulletin_items where id = ${id} limit 1`
   );
   return rows[0] ? item(rows[0]) : null;
 }
@@ -215,69 +215,78 @@ export async function saveBulletinItem(args: {
   sourceExternalId?: string | null;
   actor: { id: string; name: string };
 }): Promise<void> {
+  const sql = getSql();
   const now = new Date().toISOString();
-  await rest("bulletin_items?on_conflict=id", {
-    method: "POST",
-    body: {
-      id: args.id,
-      kind: args.kind,
-      source: "admin",
-      source_external_id: args.sourceExternalId ?? null,
-      status: args.status,
-      title: args.title,
-      body: args.body,
-      course: args.course,
-      starts_at: args.startsAt,
-      ends_at: args.endsAt,
-      location: args.location,
-      meeting_url: args.meetingUrl,
-      source_url: args.sourceUrl,
-      pinned: args.pinned,
-      urgent: args.urgent,
-      rsvp_enabled: args.rsvpEnabled,
-      expires_at: args.expiresAt,
-      published_at: args.status === "published" ? now : null,
-      created_by: args.actor.id,
-      created_by_name: args.actor.name,
-      updated_at: now,
-    },
-    prefer: "resolution=merge-duplicates,return=minimal",
-  });
+  const publishedAt = args.status === "published" ? now : null;
+  await sql`
+    insert into bulletin_items (
+      id, kind, source, source_external_id, status, title, body, course,
+      starts_at, ends_at, location, meeting_url, source_url,
+      pinned, urgent, rsvp_enabled, expires_at, published_at,
+      created_by, created_by_name, updated_at
+    )
+    values (
+      ${args.id}, ${args.kind}, 'admin', ${args.sourceExternalId ?? null}, ${args.status},
+      ${args.title}, ${args.body}, ${args.course},
+      ${args.startsAt}, ${args.endsAt}, ${args.location}, ${args.meetingUrl}, ${args.sourceUrl},
+      ${args.pinned}, ${args.urgent}, ${args.rsvpEnabled}, ${args.expiresAt}, ${publishedAt},
+      ${args.actor.id}, ${args.actor.name}, ${now}
+    )
+    on conflict (id) do update set
+      kind = excluded.kind,
+      source = excluded.source,
+      source_external_id = excluded.source_external_id,
+      status = excluded.status,
+      title = excluded.title,
+      body = excluded.body,
+      course = excluded.course,
+      starts_at = excluded.starts_at,
+      ends_at = excluded.ends_at,
+      location = excluded.location,
+      meeting_url = excluded.meeting_url,
+      source_url = excluded.source_url,
+      pinned = excluded.pinned,
+      urgent = excluded.urgent,
+      rsvp_enabled = excluded.rsvp_enabled,
+      expires_at = excluded.expires_at,
+      published_at = excluded.published_at,
+      created_by = excluded.created_by,
+      created_by_name = excluded.created_by_name,
+      updated_at = excluded.updated_at
+  `;
 }
 
 export async function patchBulletinItem(
   id: string,
   values: Record<string, unknown>
 ) {
-  await rest(`bulletin_items?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: { ...values, updated_at: new Date().toISOString() },
-  });
+  const sql = getSql();
+  const patch = { ...values, updated_at: new Date().toISOString() };
+  await sql`
+    update bulletin_items set ${sql(patch)} where id = ${id}
+  `;
 }
 
 export async function getOutlookEvent(externalId: string) {
-  const rows = await safeRows<OutlookAdminRow>(
-    `outlook_events?external_id=eq.${encodeURIComponent(
-      externalId
-    )}&select=*&limit=1`
+  const sql = getSql();
+  const rows = await safeQuery<OutlookAdminRow>(() =>
+    sql`select * from outlook_events where external_id = ${externalId} limit 1`
   );
   return rows[0] ? outlook(rows[0]) : null;
 }
 
 export async function getOccurrenceOverride(id: string) {
-  const rows = await safeRows<OverrideAdminRow>(
-    `class_occurrence_overrides?id=eq.${encodeURIComponent(
-      id
-    )}&select=*&limit=1`
+  const sql = getSql();
+  const rows = await safeQuery<OverrideAdminRow>(() =>
+    sql`select * from class_occurrence_overrides where id = ${id} limit 1`
   );
   return rows[0] ? override(rows[0]) : null;
 }
 
 export async function getOverrideForSourceEvent(externalId: string) {
-  const rows = await safeRows<OverrideAdminRow>(
-    `class_occurrence_overrides?source_event_id=eq.${encodeURIComponent(
-      externalId
-    )}&select=*&order=updated_at.desc&limit=1`
+  const sql = getSql();
+  const rows = await safeQuery<OverrideAdminRow>(() =>
+    sql`select * from class_occurrence_overrides where source_event_id = ${externalId} order by updated_at desc limit 1`
   );
   return rows[0] ? override(rows[0]) : null;
 }
@@ -285,39 +294,47 @@ export async function getOverrideForSourceEvent(externalId: string) {
 export async function saveOccurrenceOverride(
   entry: ClassOccurrenceOverride
 ): Promise<void> {
-  await rest("class_occurrence_overrides?on_conflict=occurrence_key", {
-    method: "POST",
-    body: {
-      id: entry.id,
-      occurrence_key: entry.occurrenceKey,
-      source_event_id: entry.sourceEventId,
-      course: entry.course,
-      action: entry.action,
-      status: entry.status,
-      original: entry.original,
-      proposed: entry.proposed,
-      reason: entry.reason,
-      created_by: entry.createdBy,
-      created_by_name: entry.createdByName,
-      created_at: entry.createdAt,
-      updated_at: entry.updatedAt,
-      restored_at: entry.restoredAt,
-    },
-    prefer: "resolution=merge-duplicates,return=minimal",
-  });
+  const sql = getSql();
+  await sql`
+    insert into class_occurrence_overrides (
+      id, occurrence_key, source_event_id, course, action, status,
+      original, proposed, reason, created_by, created_by_name,
+      created_at, updated_at, restored_at
+    )
+    values (
+      ${entry.id}, ${entry.occurrenceKey}, ${entry.sourceEventId}, ${entry.course},
+      ${entry.action}, ${entry.status},
+      ${sql.json(entry.original as never)}, ${sql.json(entry.proposed as never)},
+      ${entry.reason}, ${entry.createdBy}, ${entry.createdByName},
+      ${entry.createdAt}, ${entry.updatedAt}, ${entry.restoredAt}
+    )
+    on conflict (occurrence_key) do update set
+      id = excluded.id,
+      source_event_id = excluded.source_event_id,
+      course = excluded.course,
+      action = excluded.action,
+      status = excluded.status,
+      original = excluded.original,
+      proposed = excluded.proposed,
+      reason = excluded.reason,
+      created_by = excluded.created_by,
+      created_by_name = excluded.created_by_name,
+      updated_at = excluded.updated_at,
+      restored_at = excluded.restored_at
+  `;
 }
 
 export async function restoreOccurrenceOverride(id: string): Promise<void> {
-  await rest(`class_occurrence_overrides?id=eq.${encodeURIComponent(id)}`, {
-    method: "PATCH",
-    body: {
-      status: "restored",
-      restored_at: new Date().toISOString(),
-      updated_at: new Date().toISOString(),
-    },
-  });
-  await rest(
-    `bulletin_items?source_external_id=eq.${encodeURIComponent(id)}`,
-    { method: "PATCH", body: { status: "archived", updated_at: new Date().toISOString() } }
-  );
+  const sql = getSql();
+  const now = new Date().toISOString();
+  await sql`
+    update class_occurrence_overrides
+    set status = 'restored', restored_at = ${now}, updated_at = ${now}
+    where id = ${id}
+  `;
+  await sql`
+    update bulletin_items
+    set status = 'archived', updated_at = ${now}
+    where source_external_id = ${id}
+  `;
 }
