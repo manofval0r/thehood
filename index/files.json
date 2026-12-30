@@ -284,5 +284,18 @@
     "uploaded_by": "Valor",
     "uploaded_at": "2026-12-30T22:18:29.916Z",
     "folder": null
+  },
+  {
+    "id": "up_20d14f17_myap5gvm",
+    "course": "NUT-CYB 313",
+    "title": "NUTM-CYB-312-LI (1)",
+    "type": "pptx",
+    "url": "https://raw.githubusercontent.com/manofval0r/thehood/storage/course-files/nut-cyb-313/1798669116843-NUTM-CYB-312-LI-1.pptx",
+    "size": 2577426,
+    "source": "upload",
+    "storage_path": "nut-cyb-313/1798669116843-NUTM-CYB-312-LI-1.pptx",
+    "uploaded_by": "Valor",
+    "uploaded_at": "2026-12-30T22:18:36.850Z",
+    "folder": null
   }
 ]
