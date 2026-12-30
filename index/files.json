@@ -349,5 +349,18 @@
     "uploaded_by": "Valor",
     "uploaded_at": "2026-12-30T22:23:09.698Z",
     "folder": null
+  },
+  {
+    "id": "up_901a67d1_myapbng6",
+    "course": "CYB 301",
+    "title": "CYB 303- Week2a",
+    "type": "pptx",
+    "url": "https://raw.githubusercontent.com/manofval0r/thehood/storage/course-files/cyb-301/1798669405302-CYB-303--Week2a.pptx",
+    "size": 210949,
+    "source": "upload",
+    "storage_path": "cyb-301/1798669405302-CYB-303--Week2a.pptx",
+    "uploaded_by": "Valor",
+    "uploaded_at": "2026-12-30T22:23:25.302Z",
+    "folder": null
   }
 ]
