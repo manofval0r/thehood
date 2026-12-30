@@ -388,5 +388,18 @@
     "uploaded_by": "Valor",
     "uploaded_at": "2026-12-30T23:02:45.741Z",
     "folder": null
+  },
+  {
+    "id": "up_22f4776c_myaqqcrt",
+    "course": "CYB 301",
+    "title": "CYB 303 Week 7a",
+    "type": "pptx",
+    "url": "https://raw.githubusercontent.com/manofval0r/thehood/storage/course-files/cyb-301/1798671770916-CYB-303-Week-7a.pptx",
+    "size": 3316778,
+    "source": "upload",
+    "storage_path": "cyb-301/1798671770916-CYB-303-Week-7a.pptx",
+    "uploaded_by": "Valor",
+    "uploaded_at": "2026-12-30T23:02:50.921Z",
+    "folder": null
   }
 ]
