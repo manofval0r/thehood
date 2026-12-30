@@ -1,1 +1,67 @@
-[]
+[
+  {
+    "id": "fd_a2a0afa6-058f-4bfc-ae50-828217d94ec4",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management"
+  },
+  {
+    "id": "fd_7e1c8e81-c33d-4f5d-99a6-87b1c53ca555",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management/Assignments"
+  },
+  {
+    "id": "fd_f080e74c-4872-4f29-8cdf-063beea3251f",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management/Resources"
+  },
+  {
+    "id": "fd_63785237-ac6f-4691-9c78-0828e85a64ab",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management/Notes"
+  },
+  {
+    "id": "fd_41861976-8e78-4305-92b9-09c52315c949",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management/Notes/Week 01"
+  },
+  {
+    "id": "fd_b087dfc8-2d88-4b04-8ba6-6cd0103ae51e",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management/Notes/Week 03"
+  },
+  {
+    "id": "fd_6584fc0c-5f68-46c0-8cf0-437cbf031192",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management/Notes/Week 05"
+  },
+  {
+    "id": "fd_51cb3a51-d4ed-4b4b-b70f-95a394c10ef7",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management/Notes/Week 02"
+  },
+  {
+    "id": "fd_3819207f-8361-42a5-a5fa-d20049dffd97",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management/Notes/Week 08"
+  },
+  {
+    "id": "fd_6a9c12ba-c883-450c-9331-94e576e63586",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management/Notes/Week 04"
+  },
+  {
+    "id": "fd_a00ebbeb-6257-46c8-a9ca-b365ad0d7410",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management/Notes/Week 09"
+  },
+  {
+    "id": "fd_a23bdbe5-ec23-45c9-a75a-7ea0e2c6495e",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management/Notes/Week 07"
+  },
+  {
+    "id": "fd_7bec4783-c922-420f-b867-326a7784f615",
+    "course": "NUT-MAN 315",
+    "path": "NUT-MAN 315 — Marketing Management/Notes/Week 06"
+  }
+]
